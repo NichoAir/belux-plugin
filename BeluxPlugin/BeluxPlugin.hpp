@@ -147,14 +147,6 @@ protected:
 	bool wasConnected = false; // to detect the moment the client disconnects
 	/** icao -> (callsign -> facility) of all other controllers whose callsign starts with that icao */
 	map<string, map<string, int>> airportControllers;
-	/**
-	 * Stations that cover other airports than the one in their callsign (pattern with * wildcard -> airports).
-	 * They count as controllers of all listed airports for the lowest-station check. Fixed in the code (add stations here).
-	 */
-	const map<string, vector<string>> coverage = {
-		{ "EBBR_APP", { "EBBR", "EBAW", "EBCI" } },
-		{ "EBBR_*_APP", { "EBBR", "EBAW", "EBCI" } },
-	};
 
 	// ---- sync / squawk -------------------------------------------------------------------------------------
 	BeluxSync sync;

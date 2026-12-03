@@ -8,15 +8,32 @@ using namespace EuroScopePlugIn;
 void BeluxSync::add(const std::string& callsign, const std::string& newScratch, const std::string& oldScratch)
 {
 	std::string trimmedNew = boost::trim_copy(newScratch);
-	std::string trimmedOld = boost::trim_copy(oldScratch);
+	std::string trimmedOld = restoreValue(callsign, oldScratch);
 
 	auto& q = queue_[callsign];
 
-	// don't queue the same message twice in a row
-	if (!q.empty() && boost::iequals(q.back().newScratch, trimmedNew)) return;
+	// don't queue the same message twice in a row (bursts have no newScratch)
+	if (!q.empty() && q.back().burst.empty() && boost::iequals(q.back().newScratch, trimmedNew)) return;
 
 	q.push_back({ std::move(trimmedNew), std::move(trimmedOld) });
 	states_.try_emplace(callsign);
+}
+
+/**
+ * The scratch pad to restore after a message. While another sync of the callsign is pending, the scratch pad may
+ * still hold its message, so the old value of the pending one is reused. Our own messages are never restored.
+ */
+std::string BeluxSync::restoreValue(const std::string& callsign, const std::string& currentScratch) const
+{
+	if (const auto pending = queue_.find(callsign); pending != queue_.end() && !pending->second.empty())
+	{
+		return pending->second.back().oldScratch;
+	}
+
+	std::string value = boost::trim_copy(currentScratch);
+	if (boost::istarts_with(value, ".BELUX_")) value.clear();
+
+	return value;
 }
 
 void BeluxSync::addBurst(const std::string& callsign, std::vector<std::string> writes, const std::string& oldScratch)
@@ -24,7 +41,7 @@ void BeluxSync::addBurst(const std::string& callsign, std::vector<std::string> w
 	if (writes.empty()) return;
 
 	Msg msg;
-	msg.oldScratch = boost::trim_copy(oldScratch);
+	msg.oldScratch = restoreValue(callsign, oldScratch);
 	msg.burst = std::move(writes);
 
 	queue_[callsign].push_back(std::move(msg));

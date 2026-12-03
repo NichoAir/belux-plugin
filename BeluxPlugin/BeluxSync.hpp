@@ -35,6 +35,9 @@ public:
 	void clear();
 
 private:
+	/** The scratch pad value to restore for a new message of a callsign. */
+	std::string restoreValue(const std::string& callsign, const std::string& currentScratch) const;
+
 	enum class State { Free, WaitOnSync, WaitOnRestore };
 
 	struct Msg
@@ -50,6 +53,7 @@ private:
 		std::chrono::steady_clock::time_point lastTrigger{};
 	};
 
+	// processQueue is called from OnTimer (once per second), so a queue is effectively worked at a 1 s cadence per aircraft
 	static constexpr double TIMEOUT_SECONDS = 0.5;
 	static constexpr int SLEEP_MS = 150;
 

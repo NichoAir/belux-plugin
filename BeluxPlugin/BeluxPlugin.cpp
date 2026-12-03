@@ -49,9 +49,18 @@ namespace
 
 	const RequestKind* requestKindByType(const string& type)
 	{
-		for (const auto& kind : REQUEST_KINDS) if (type == kind.type) return &kind;
+		for (const auto& kind : REQUEST_KINDS) if (boost::iequals(type, kind.type)) return &kind;
 		return nullptr;
 	}
+
+	/**
+	 * Stations that cover other airports than the one in their callsign (callsign pattern with * wildcard -> airports).
+	 * They count as controllers of all listed airports for the lowest-station check. Add stations here.
+	 */
+	const map<string, vector<string>> COVERAGE = {
+		{ "EBBR_APP", { "EBBR", "EBAW", "EBCI" } },
+		{ "EBBR_*_APP", { "EBBR", "EBAW", "EBCI" } },
+	};
 
 	/** Case insensitive match of text against a pattern where * stands for any characters. */
 	bool globMatch(const string& pattern, const string& text)
@@ -214,6 +223,7 @@ BeluxPlugin::~BeluxPlugin()
 	for (auto* screen : screens) screen->detach();
 	screens.clear();
 	delete processed;
+	delete procedureAssigner;
 }
 
 void BeluxPlugin::versionCheck()
@@ -640,8 +650,6 @@ void BeluxPlugin::OnGetTagItem(CFlightPlan FlightPlan, CRadarTarget RadarTarget,
 {
 	const size_t buf_size = 16;
 	// Only work on tag items we actually care about.
-	sync.processQueue(this);
-
 	switch (ItemCode)
 	{
 	case TagDefinitions::item_intersection_able:
@@ -698,19 +706,19 @@ void BeluxPlugin::OnGetTagItem(CFlightPlan FlightPlan, CRadarTarget RadarTarget,
 				// request letter + place in the queue, e.g. S1 = first in the startup queue
 				(*pRGB) = RGB(255, 255, 255);
 				const string text = string(1, req->second.letter) + std::to_string(requestPosition(reqCallsign));
-				strcpy_s(sItemString, buf_size, text.c_str());
+				strncpy_s(sItemString, buf_size, text.c_str(), buf_size - 1);
 			}
 			else
 			{
 				const long long nowSec = chrono::duration_cast<chrono::seconds>(chrono::system_clock::now().time_since_epoch()).count();
-				const int minutes = static_cast<int>((nowSec - req->second.time) / 60);
+				const int minutes = static_cast<int>((std::clamp)((nowSec - req->second.time) / 60, 0LL, 999LL)); // clock skew of other controllers
 
 				if (minutes >= request_warning_minutes) (*pRGB) = RGB(255, 70, 70);
 				else if (minutes >= request_caution_minutes) (*pRGB) = RGB(255, 220, 0);
 				else (*pRGB) = RGB(190, 190, 190);
 
 				const string text = std::to_string(minutes) + "m";
-				strcpy_s(sItemString, buf_size, text.c_str());
+				strncpy_s(sItemString, buf_size, text.c_str(), buf_size - 1);
 			}
 		}
 		break;
@@ -1271,7 +1279,7 @@ void BeluxPlugin::refreshControllers()
 		// e.g. EBBR_APP also covers EBAW and EBCI, so it counts as lower station there
 		if (cs.size() >= 5 && cs[4] == '_') fresh[cs.substr(0, 4)][cs] = facility;
 
-		for (const auto& [pattern, airports] : coverage)
+		for (const auto& [pattern, airports] : COVERAGE)
 		{
 			if (!globMatch(pattern, cs)) continue;
 
@@ -1320,8 +1328,10 @@ bool BeluxPlugin::enableAuto(const string& icao)
 	if (hasLowerAtc(icao, true))
 	{
 		string list;
+		const int myFacility = ControllerMyself().GetFacility();
 		for (const auto& [callsign, facility] : airportControllers[icao])
 		{
+			if (facility > myFacility) continue; // higher level stations don't block
 			if (!list.empty()) list += " | ";
 			list += callsign;
 		}
@@ -1786,31 +1796,8 @@ void BeluxPlugin::resyncStates(const set<string>& airports)
 	size_t requestsSent = 0;
 	size_t intersectionsSent = 0;
 
-	// requests
-	for (const auto& [callsign, req] : requests)
-	{
-		if (!airports.contains(req.adep)) continue;
-
-		CFlightPlan fp = FlightPlanSelect(callsign.c_str());
-		if (!fp.IsValid()) continue;
-
-		sync.add(callsign, string(REQ_TAG) + req.type + "/" + std::to_string(req.time),
-		         fp.GetControllerAssignedData().GetScratchPadString());
-		++requestsSent;
-	}
-
-	// intersections
-	for (const auto& [callsign, entry] : intersections)
-	{
-		CFlightPlan fp = FlightPlanSelect(callsign.c_str());
-		if (!fp.IsValid() || !airports.contains(string(fp.GetFlightPlanData().GetOrigin()))) continue;
-
-		const string scratch = fp.GetControllerAssignedData().GetScratchPadString();
-		if (!entry.first.empty()) { sync.add(callsign, string(INT_TAG) + "A_" + entry.first, scratch); ++intersectionsSent; }
-		if (!entry.second.empty()) { sync.add(callsign, string(INT_TAG) + "S_" + entry.second, scratch); ++intersectionsSent; }
-	}
-
 	// clearance flags + ground statuses (same aircraft filter as the "Sync" plugin)
+	// first: the bursts decide the scratch pad to restore, requests / intersections of the same aircraft reuse it
 	for (CFlightPlan fp = FlightPlanSelectFirst(); fp.IsValid(); fp = FlightPlanSelectNext(fp))
 	{
 		if (!airports.contains(string(fp.GetFlightPlanData().GetOrigin()))) continue;
@@ -1845,6 +1832,30 @@ void BeluxPlugin::resyncStates(const set<string>& airports)
 
 		sync.addBurst(callsign, writes, oldIsKeyword ? writes.back() : oldScratch);
 		++aircraftSynced;
+	}
+
+	// requests
+	for (const auto& [callsign, req] : requests)
+	{
+		if (!airports.contains(req.adep)) continue;
+
+		CFlightPlan fp = FlightPlanSelect(callsign.c_str());
+		if (!fp.IsValid()) continue;
+
+		sync.add(callsign, string(REQ_TAG) + req.type + "/" + std::to_string(req.time),
+		         fp.GetControllerAssignedData().GetScratchPadString());
+		++requestsSent;
+	}
+
+	// intersections
+	for (const auto& [callsign, entry] : intersections)
+	{
+		CFlightPlan fp = FlightPlanSelect(callsign.c_str());
+		if (!fp.IsValid() || !airports.contains(string(fp.GetFlightPlanData().GetOrigin()))) continue;
+
+		const string scratch = fp.GetControllerAssignedData().GetScratchPadString();
+		if (!entry.first.empty()) { sync.add(callsign, string(INT_TAG) + "A_" + entry.first, scratch); ++intersectionsSent; }
+		if (!entry.second.empty()) { sync.add(callsign, string(INT_TAG) + "S_" + entry.second, scratch); ++intersectionsSent; }
 	}
 
 	printMessage("Sync", "Synced " + std::to_string(aircraftSynced) + " aircraft (clearance flag / ground status), "
@@ -1985,7 +1996,7 @@ void BeluxPlugin::OnFlightPlanControllerAssignedDataUpdate(CFlightPlan FlightPla
 				{
 					try
 					{
-						requests[callsign] = Request{ type, kind->letter, std::stoll(value->substr(slash + 1)), adep };
+						requests[callsign] = Request{ kind->type, kind->letter, std::stoll(value->substr(slash + 1)), adep };
 					}
 					catch (const std::exception&) {}
 				}
