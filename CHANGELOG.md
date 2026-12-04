@@ -19,7 +19,7 @@
   - A running auto mode is switched off automatically as soon as a **lower** station connects, or when the airport is no longer active.
   - If two stations end up in auto mode on the same airport, the higher level backs off. On equal level the alphabetically later callsign backs off.
 - Auto mode is switched off when the client disconnects. Requests, intersections and remembered states are kept; other controllers can re-send changes made in the meantime with `.belux sync`. After a reconnect, enable it again with `.belux auto`.
-- **Stations covering several airports:** a station counts as controller of every airport in its `coverage` entry, not only of the one in its callsign. By default `EBBR_APP` (and `EBBR_*_APP`) covers EBBR, EBAW and EBCI. So a CTR such as `EBBU_W_CTR` can't auto-assign on those airports while the approach is online, and an approach that auto-assigns for EBCI sees `EBCI_TWR` as lower station.
+- **Stations covering several airports:** a station counts as controller of every airport in the built-in coverage list, not only of the one in its callsign. `EBBR_*APP` and `EBBR_*DEP` (approach and departure) cover EBBR, EBMB, EBAW and EBCI, all other `EBBR_*` stations cover EBBR and EBMB. So a CTR such as `EBBU_W_CTR` can't auto-assign on those airports while the approach is online, and an approach that auto-assigns for EBCI sees `EBCI_TWR` as lower station.
 - After a successful auto assignment a marker (`.BELUX_AUTO_<callsign>`) is sent to the other controllers, who get a chat notice.
 
 #### Tag function "Auto SID + squawk"
@@ -51,6 +51,7 @@
 - `.belux auto [ICAO ...]`: toggle auto mode.
 - `.belux sync <ICAO ...>`: re-sends everything the other controllers might have missed, **only for the airports you name** (nothing is synced automatically; without an airport you get a hint):
   - clearance flags and ground statuses of aircraft on the ground (within 5 NM of origin, 60 kt or less, correlated, not tracked), like the "Sync" plugin,
+  - assigned squawks (ASSR) of the same aircraft: the current value is written again so EuroScope can send it to the other controllers,
   - pending requests,
   - intersections.
   - If the stored old scratch pad is itself a status keyword, it is not restored, so stale statuses aren't re-broadcast.
@@ -71,10 +72,6 @@
 ### Configuration (`belux_config.json`, all sections optional)
 
 ```json
-"coverage": {
-    "EBBR_APP": ["EBBR", "EBAW", "EBCI"],
-    "EBBR_*_APP": ["EBBR", "EBAW", "EBCI"]
-},
 "requests": {
     "caution_minutes": 5,
     "warning_minutes": 10
@@ -86,7 +83,6 @@
 }
 ```
 
-- `coverage`: stations that cover other airports than the one in their callsign (`*` works as wildcard in the callsign). If present it replaces the built-in default, which is the entry shown above.
 - `requests`: minutes after which the request timer turns yellow / red. The defaults are guesses and may need adjusting.
 - `intersection.list`: airport, then departure runway, then the intersections offered in the popup. There is no built-in list; without entries only **Custom** and **Clear** are offered.
 - `.belux reload` re-reads both sections.

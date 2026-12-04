@@ -205,6 +205,7 @@ protected:
 	// requests
 	void openRequestMenu(CFlightPlan fp, RECT area);
 	void applyRequest(CFlightPlan fp, const string& label);
+	bool requestFulfilled(CFlightPlan& fp, const string& type);
 	int requestPosition(const string& callsign) const;
 	bool isIfr(CFlightPlan& fp);
 

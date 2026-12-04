@@ -33,12 +33,11 @@ namespace
 	};
 
 	constexpr RequestKind REQUEST_KINDS[] = {
-		{ "IFR Clearance", "clearance", 'C' },
+		{ "Clearance", "clearance", 'C' },
 		{ "Startup", "startup", 'S' },
 		{ "Pushback", "pushback", 'P' },
 		{ "Taxi", "taxi", 'T' },
 		{ "Departure", "departure", 'D' },
-		{ "VFR", "vfr", 'V' },
 	};
 
 	const RequestKind* requestKindByLabel(const string& label)
@@ -58,8 +57,9 @@ namespace
 	 * They count as controllers of all listed airports for the lowest-station check. Add stations here.
 	 */
 	const map<string, vector<string>> COVERAGE = {
-		{ "EBBR_APP", { "EBBR", "EBAW", "EBCI" } },
-		{ "EBBR_*_APP", { "EBBR", "EBAW", "EBCI" } },
+		{ "EBBR_*APP", { "EBBR", "EBMB", "EBAW", "EBCI" } },
+		{ "EBBR_*DEP", { "EBBR", "EBMB", "EBAW", "EBCI" } }, // departure position, same level as approach
+		{ "EBBR_*", { "EBBR", "EBMB" } },
 	};
 
 	/** Case insensitive match of text against a pattern where * stands for any characters. */
@@ -1688,24 +1688,49 @@ int BeluxPlugin::requestPosition(const string& callsign) const
 	return position;
 }
 
+/**
+ * True if the state the request waits for is already reached: clearance flag set (clearance), ES ground state or
+ * GroundRadar status STUP / PUSH / TAXI / DEPA. Such a request would never be cleared, because requests are
+ * cleared when the state changes.
+ */
+bool BeluxPlugin::requestFulfilled(CFlightPlan& fp, const string& type)
+{
+	if (type == "clearance") return fp.GetClearenceFlag();
+
+	const string state = fp.GetGroundState();
+
+	std::optional<BeluxGroundStatus> tracked;
+	if (const auto it = groundTrack.find(fp.GetCallsign()); it != groundTrack.end()) tracked = it->second.status;
+
+	const auto reached = [&](const char* esState, BeluxGroundStatus status)
+	{
+		return state == esState || (tracked.has_value() && *tracked == status);
+	};
+
+	if (type == "startup") return reached("STUP", BeluxGroundStatus::Stup);
+	if (type == "pushback") return reached("PUSH", BeluxGroundStatus::Push);
+	if (type == "taxi") return reached("TAXI", BeluxGroundStatus::Taxi);
+	if (type == "departure") return reached("DEPA", BeluxGroundStatus::Takeoff);
+
+	return false;
+}
+
 void BeluxPlugin::openRequestMenu(CFlightPlan fp, RECT area)
 {
 	if (!fp.IsValid()) return;
 	if (!activeAirports.contains(string(fp.GetFlightPlanData().GetOrigin()))) return;
 
 	const int pickId = TagDefinitions::function_request_pick;
-	const bool vfr = (string(fp.GetFlightPlanData().GetPlanType()) == "V");
 
 	OpenPopupList(area, "REQ", 1);
 	AddPopupListElement("No Req", "No Req", pickId, false, EuroScopePlugIn::POPUP_ELEMENT_NO_CHECKBOX, false, false);
 
 	for (const auto& kind : REQUEST_KINDS)
 	{
-		const string type = kind.type;
-		if (type == "clearance" && vfr) continue; // IFR clearance only for IFR
-		if (type == "vfr" && !vfr) continue;
+		// a request whose state was already reached can't be requested (it would never be cleared)
+		const bool done = requestFulfilled(fp, kind.type);
 
-		AddPopupListElement(kind.label, kind.label, pickId, false, EuroScopePlugIn::POPUP_ELEMENT_NO_CHECKBOX, false, false);
+		AddPopupListElement(kind.label, kind.label, pickId, false, EuroScopePlugIn::POPUP_ELEMENT_NO_CHECKBOX, done, false);
 	}
 }
 
@@ -1726,7 +1751,7 @@ void BeluxPlugin::applyRequest(CFlightPlan fp, const string& label)
 	}
 
 	const RequestKind* kind = requestKindByLabel(label);
-	if (kind == nullptr) return;
+	if (kind == nullptr || requestFulfilled(fp, kind->type)) return;
 
 	if (!activeAirports.contains(adep))
 	{
@@ -1795,6 +1820,7 @@ void BeluxPlugin::resyncStates(const set<string>& airports)
 	size_t aircraftSynced = 0;
 	size_t requestsSent = 0;
 	size_t intersectionsSent = 0;
+	size_t squawksSent = 0;
 
 	// clearance flags + ground statuses (same aircraft filter as the "Sync" plugin)
 	// first: the bursts decide the scratch pad to restore, requests / intersections of the same aircraft reuse it
@@ -1819,6 +1845,14 @@ void BeluxPlugin::resyncStates(const set<string>& airports)
 		if (tracked != groundTrack.end()) status = tracked->second.status;
 		if (!status.has_value()) status = statusFromString(fp.GetGroundState());
 		if (status.has_value() && *status == BeluxGroundStatus::NoState) status.reset();
+
+		// assigned squawk (ASSR): written again with the same value so ES can send it to the other controllers
+		const string assignedSquawk = fp.GetControllerAssignedData().GetSquawk();
+		if (!(assignedSquawk.empty() || assignedSquawk == "0000" || assignedSquawk == "1234"))
+		{
+			fp.GetControllerAssignedData().SetSquawk(assignedSquawk.c_str());
+			++squawksSent;
+		}
 
 		std::vector<std::string> writes;
 		if (cleared) writes.emplace_back("CLEA");
@@ -1859,7 +1893,7 @@ void BeluxPlugin::resyncStates(const set<string>& airports)
 	}
 
 	printMessage("Sync", "Synced " + std::to_string(aircraftSynced) + " aircraft (clearance flag / ground status), "
-	                         + std::to_string(requestsSent) + " request(s), " + std::to_string(intersectionsSent) + " intersection(s).");
+	                         + std::to_string(squawksSent) + " squawk(s), " + std::to_string(requestsSent) + " request(s), " + std::to_string(intersectionsSent) + " intersection(s).");
 }
 
 // ---------------------------------------------------------------------------
@@ -1961,7 +1995,7 @@ void BeluxPlugin::OnFlightPlanControllerAssignedDataUpdate(CFlightPlan FlightPla
 			if ((state == "STUP" && type == "startup") ||
 				(state == "PUSH" && type == "pushback") ||
 				(state == "TAXI" && type == "taxi") ||
-				(state == "DEPA" && (type == "departure" || type == "vfr")))
+				(state == "DEPA" && (type == "departure" || type == "clearance")))
 			{
 				requests.erase(pending);
 			}
