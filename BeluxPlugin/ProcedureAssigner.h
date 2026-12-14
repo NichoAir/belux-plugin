@@ -3,6 +3,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <chrono>
+#include <optional>
 
 #include "EuroScopePlugIn.h"
 #include "SidAllocation.h"
@@ -16,7 +18,12 @@ private:
 	const std::map<std::string, std::vector<std::string>>* departure_runways;
 	const std::map<std::string, std::vector<std::string>>* arrival_runways;
 	std::set<std::string> airports;
-	std::map<std::string, std::optional<SidEntry>> cache;
+	struct CacheEntry
+	{
+		std::optional<SidEntry> entry;
+		std::chrono::steady_clock::time_point created;
+	};
+	std::map<std::string, CacheEntry> cache; // callsign -> suggestion, expires after a few minutes
 	std::function<void(const std::string&)> debug_printer;
 	/**
  * \brief Verifies if we should still process the flight plan. This checks, but does not modify the `processed` var,
@@ -42,10 +49,15 @@ public:
 	 */
 	std::optional<SidEntry> process_flight_plan(const EuroScopePlugIn::CFlightPlan& flight_plan, bool force = false);
 	/**
-	 * \brief Fetches the SID allocations from the internet and parses these.
-	 * \return Amount of allocation rules retrieved and parsed.
+	 * \brief Downloads the SID allocation file. Touches no EuroScope or member state, safe to run on a worker thread.
+	 * \return The file content. Throws on failure.
 	 */
-	size_t fetch_sid_allocation() const;
+	static std::string download_sid_allocation();
+	/**
+	 * \brief Parses a downloaded SID allocation file (main thread only) and clears the suggestion cache.
+	 * \return Amount of allocation rules parsed.
+	 */
+	size_t parse_sid_allocation(const std::string& allocation);
 	/**
 	 * \brief Reads LARA instructions relative to dll path from TopSky
 	 * \return Amount of parsed LARA entries
@@ -60,6 +72,10 @@ public:
 	 * \param flight_plan The disconnected flight plan
 	 */
 	void on_disconnect(const EuroScopePlugIn::CFlightPlan& flight_plan);
+	/**
+	 * \brief Forgets the cached suggestion of a callsign, e.g. when its flight plan (route, destination) changed.
+	 */
+	void invalidate(const std::string& callsign);
 	void set_runways(const std::map<std::string, std::vector<std::string>>* active_departure_runways, const std::map<std::string, std::vector<std::string>>* active_arrival_runways);
 	/**
 	 * \brief Suggests, but does not assign, a procedure for the provided flight plan, using caching.

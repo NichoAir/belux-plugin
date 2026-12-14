@@ -34,18 +34,31 @@ public:
     int closest(std::vector<int> const& vec, int value);
     string closest_location(double lat, double lon);
     double haversine(double lat1, double lon1, double lat2, double lon2);
-    tuple<double, double> calculate_mach(string callsign, int flightlevel, int gs, double hdg, double lat, double lon);
+    tuple<double, double> calculate_mach(const string& callsign, int flightlevel, int gs, double hdg, double lat, double lon);
+    /** Drops the cached mach value of a callsign (disconnect). */
+    void forget(const string& callsign) { mach_timeout.erase(callsign); }
+    /** Frees the weather data (mach visualisation switched off). */
+    void clear_weather();
 
-    static string http_download(string url);
-    string fetch_weather_file();
+    /** Downloads the weather file. Worker thread safe (no member / EuroScope access), throws on failure. */
+    static string download_weather_file();
+    /** Parses a downloaded weather file (main thread). Throws on failure and keeps the old data. Returns the date string. */
+    string load_weather_file(const string& json);
+
 
     string plugin_path;
     Document weatherdoc;
+    bool weather_loaded = false;
 
     map<string, tuple<tuple<double,double>, time_t>> mach_timeout;
     time_t RETENTION = 1000;
 
-    static string https_fetch_file(string url);
+    /**
+     * HTTP(S) request via WinINet. Worker thread safe (no member / EuroScope access).
+     * headers: "Name: value\r\n" lines. Throws std::runtime_error on failure or a status other than 200.
+     */
+    static string http_request(const string& host, const string& path, bool https, const string& method,
+                               const string& headers, const string& body, int timeout_ms);
 
     map<string, tuple<double, double>> locations = {
         {"DVR",  {51.160,1.331}},

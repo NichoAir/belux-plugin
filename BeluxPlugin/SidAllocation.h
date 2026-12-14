@@ -5,6 +5,7 @@
 #include <vector>
 #include <ctime>
 #include <set>
+#include <map>
 #include <memory>
 #include <chrono>
 
@@ -65,11 +66,16 @@ public:
 		const int engine_count, const std::string& runway,
 		const std::chrono::time_point<std::chrono::system_clock>& now, const std::vector<std::string>& active_areas,
 		const std::vector<std::string>& active_runways) const;
-	std::set<std::string> sids_for_airport(const std::string& adep) const;
-	std::set<std::string> fixes_for_airport(const std::string& airport) const;
+	/** SID names of an airport. Built once per parse, so this is a lookup, not a scan of all entries. */
+	const std::set<std::string>& sids_for_airport(const std::string& adep) const;
+	/** SID exit fixes of an airport. Built once per parse. */
+	const std::set<std::string>& fixes_for_airport(const std::string& airport) const;
 
 private:
 	std::unique_ptr<std::vector<SidEntry>> entries;
+	// per airport, filled by parse_string (mutable: parse_string is const like the entries pointer)
+	mutable std::map<std::string, std::set<std::string>> sids_by_airport;
+	mutable std::map<std::string, std::set<std::string>> fixes_by_airport;
 	static std::optional<SidEntry> parse_line(const std::string& line);
 	static std::optional<TimeActivation> parse_time_activation(const std::string& line_start,
 		const std::string& line_end);

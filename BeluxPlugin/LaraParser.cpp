@@ -1,7 +1,7 @@
 #include "LaraParser.h"
 
-#include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string.hpp>
 
@@ -28,8 +28,15 @@ size_t LaraParser::parse_string(const std::string& input) const
 
 	for (std::string line; std::getline(iss, line);)
 	{
-		if (auto maybe_entry = parse_line(line); maybe_entry.has_value())
-			entries->push_back(maybe_entry.value());
+		// one malformed line (comment, header, typo) only skips that line, not the whole file
+		try
+		{
+			if (auto maybe_entry = parse_line(line); maybe_entry.has_value())
+				entries->push_back(maybe_entry.value());
+		}
+		catch (const std::exception&)
+		{
+		}
 	}
 
 	return entries->size();
@@ -40,10 +47,6 @@ std::vector<std::string> LaraParser::get_active(const tm& now) const
 	std::vector<std::string> out;
 	for (const auto& entry: *entries)
 	{
-		if (entry.name == std::string("EBTRAS6"))
-		{
-			std::cout << entry.name;
-		}
 		if (is_entry_active(entry, now))
 			out.emplace_back(entry.name);
 	}
@@ -115,35 +118,21 @@ bool LaraParser::is_entry_active(const LaraEntry& entry, const tm& now)
 	if (entry.weekdays.find(weekday) == std::string::npos)
 		return false; // Incorrect weekday
 
-	// Check between start and end date / month, careful cuz of weird month indexing
-	const int sane_month = now.tm_mon + 1;
-	if (entry.start_month <= entry.end_month)
+	// Check between start and end date. Compare as MMDD numbers, careful cuz of weird month indexing (tm_mon is 0-11)
+	const int today = (now.tm_mon + 1) * 100 + now.tm_mday;
+	const int start = entry.start_month * 100 + entry.start_date;
+	const int end = entry.end_month * 100 + entry.end_date;
+	if (start <= end)
 	{
-		if (sane_month < entry.start_month || sane_month > entry.end_month)
+		// e.g. 0102 - 1224: inside the range
+		if (today < start || today > end)
 			return false;
-
-		if (sane_month == entry.start_month && now.tm_mday < entry.start_date)
-			return false;
-
-		if (sane_month == entry.end_month && now.tm_mday > entry.end_date)
-			return false;
-
-		// We're now in the valid zone and can return false onto time checks
 	}
 	else
 	{
-		// start_month > end_month, so we gotta be larger than start or smaller than end
-		// Or, we return false the loop if we are before start but after end, respecting dates
-		if (sane_month < entry.start_month && sane_month > entry.end_month)
+		// e.g. 1115 - 0310: the range crosses new year, so we must be after the start OR before the end
+		if (today < start && today > end)
 			return false;
-
-		// Now, we should handle the case where we are in the start month
-		if (sane_month >= entry.start_month && now.tm_mday < entry.start_date)
-			return false;
-		// The case where we are in the end month
-		if (sane_month <= entry.end_month && now.tm_mday > entry.end_date)
-			return false;
-		// We're good, check the time
 	}
 
 	// Check between start and end time

@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <sstream>
+#include <stdexcept>
 #include <variant>
 #include <vector>
 #include <boost/algorithm/string/predicate.hpp>
@@ -19,12 +20,27 @@ size_t SidAllocation::parse_string(const std::string& input) const
 {
 	std::istringstream iss(input);
 	entries->clear();
+	sids_by_airport.clear();
+	fixes_by_airport.clear();
 
 	// We _have_ to parse this in order, this is important for the rules engine
 	for (std::string line; std::getline(iss, line);)
 	{
-		if (auto maybe_entry = parse_line(line); maybe_entry.has_value())
-			entries->push_back(maybe_entry.value());
+		// one malformed line (comment, header, typo) only skips that line, not the whole file
+		try
+		{
+			if (auto maybe_entry = parse_line(line); maybe_entry.has_value())
+				entries->push_back(maybe_entry.value());
+		}
+		catch (const std::exception&)
+		{
+		}
+	}
+
+	for (const auto& entry : *entries)
+	{
+		sids_by_airport[entry.adep].insert(entry.sid);
+		fixes_by_airport[entry.adep].insert(entry.exit_point);
 	}
 
 	return entries->size();
@@ -50,7 +66,7 @@ std::optional<SidEntry> SidAllocation::find(const std::string& adep, const std::
 		return true;
 	};
 
-	for (auto entry : *entries)
+	for (const auto& entry : *entries) // no copy of every entry (strings, vector) per call
 	{
 		if (entry.adep != adep)
 			continue;
@@ -58,7 +74,7 @@ std::optional<SidEntry> SidAllocation::find(const std::string& adep, const std::
 			continue;
 		if (entry.rwy != runway)
 			continue;
-		if (entry.ades.empty() && !does_ades_match(entry.ades, ades))
+		if (!does_ades_match(entry.ades, ades)) // empty reference matches any ADES
 			continue;
 		if (engine_count != 4 && entry.aircraft_class == four_engined)
 			continue;
@@ -90,32 +106,18 @@ std::optional<SidEntry> SidAllocation::find(const std::string& adep, const std::
 	return {};
 }
 
-std::set<std::string> SidAllocation::sids_for_airport(const std::string& adep) const
+const std::set<std::string>& SidAllocation::sids_for_airport(const std::string& adep) const
 {
-	std::set<std::string> result;
-	for (auto& entry : *entries)
-	{
-		if (entry.adep != adep)
-			continue;
-
-		result.insert(entry.sid);
-	}
-
-	return result;
+	static const std::set<std::string> none;
+	const auto it = sids_by_airport.find(adep);
+	return it == sids_by_airport.end() ? none : it->second;
 }
 
-std::set<std::string> SidAllocation::fixes_for_airport(const std::string& airport) const
+const std::set<std::string>& SidAllocation::fixes_for_airport(const std::string& airport) const
 {
-	std::set<std::string> result;
-	for (auto& entry : *entries)
-	{
-		if (entry.adep != airport)
-			continue;
-
-		result.insert(entry.exit_point);
-	}
-
-	return result;
+	static const std::set<std::string> none;
+	const auto it = fixes_by_airport.find(airport);
+	return it == fixes_by_airport.end() ? none : it->second;
 }
 
 std::optional<SidEntry> SidAllocation::parse_line(const std::string& line)

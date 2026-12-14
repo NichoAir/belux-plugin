@@ -1,9 +1,11 @@
 #include "pch.h"
 #include "BeluxUtil.hpp"
-#define CURL_STATICLIB
-#include <curl\curl.h>
-#include <curl\easy.h>
 #include <wininet.h>
+#include <optional>
+#include <memory>
+#include <stdexcept>
+
+#pragma comment(lib, "Wininet.lib")
 
 using namespace std;
 using namespace rapidjson;
@@ -22,148 +24,176 @@ BeluxUtil::BeluxUtil()
 
 namespace
 {
-	std::size_t callback(
-		const char* in,
-		std::size_t size,
-		std::size_t num,
-		std::string* out)
+	struct InternetHandleCloser
 	{
-		const std::size_t totalBytes(size * num);
-		out->append(in, totalBytes);
-		return totalBytes;
+		void operator()(void* handle) const { if (handle != nullptr) InternetCloseHandle(handle); }
+	};
+	using InternetHandle = std::unique_ptr<void, InternetHandleCloser>;
+
+	string failure(const string& what)
+	{
+		return what + " failed (error " + to_string(GetLastError()) + ")";
 	}
 }
 
-string BeluxUtil::http_download(string url)
+/**
+ * The one HTTP(S) client of the plugin (WinINet, part of Windows: no OpenSSL / curl in the DLL).
+ * Runs on worker threads: no EuroScope calls, no members. Handles chunked answers, checks certificates for HTTPS.
+ * Throws std::runtime_error on any failure, including a status other than 200.
+ */
+string BeluxUtil::http_request(const string& host, const string& path, bool https, const string& method,
+                               const string& headers, const string& body, int timeout_ms)
 {
-	CURL* curl;
-	CURLcode res;
-	std::unique_ptr<std::string> httpData(new std::string());
-	curl = curl_easy_init();
-	if (curl)
-	{
-		//fopen_s(&fp, location.c_str(), "wb");
-		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-		curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 3);
-		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, callback);
-		curl_easy_setopt(curl, CURLOPT_WRITEDATA, httpData.get());
-		res = curl_easy_perform(curl);
-		curl_easy_cleanup(curl);
-		if (res == CURLcode::CURLE_OK)
-		{
-			return *httpData.get();
-		}
-		else
-		{
-			throw exception(string("failed fetching weather file. Error code: " + to_string(int(res))).c_str());
-		}
-	}
-	return "";
-}
+	InternetHandle session(InternetOpenA("Belux Plugin", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0));
+	if (!session) throw runtime_error(failure("Opening the internet session"));
 
-string BeluxUtil::fetch_weather_file()
-{
-	try
-	{
-		string response = http_download("http://www.wachters.be/windy/weather.json");
-		if (weatherdoc.Parse<0>(response.c_str()).HasParseError())
-		{
-			throw exception("weather.json could not be parsed succesfully.");
-		}
-		return weatherdoc["info"].GetObject()["datestring"].GetString();
-	}
-	catch (exception& e)
-	{
-		AfxMessageBox(e.what(), MB_OK);
-		return "nil";
-	}
-}
+	DWORD timeout = timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : 5000;
+	InternetSetOptionA(session.get(), INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+	InternetSetOptionA(session.get(), INTERNET_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
+	InternetSetOptionA(session.get(), INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
 
-string BeluxUtil::https_fetch_file(string url)
-{
-	// TODO handle null internet_handle
-	HINTERNET internet_handle = InternetOpen("Belux Plugin", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-	// TODO handle null handle
-	HINTERNET url_handle = InternetOpenUrl(internet_handle, url.c_str(), NULL, 0, INTERNET_FLAG_RELOAD, NULL);
-	// TODO download shit
-	constexpr size_t buffer_block_size = 5120; // 5kiB, should be enough in most cases as a start
-	size_t buffer_size = buffer_block_size;
-	char* buffer = new char[buffer_size];
-	DWORD bytes_read = 0;
+	InternetHandle connection(InternetConnectA(session.get(), host.c_str(),
+	                                           https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT,
+	                                           NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0));
+	if (!connection) throw runtime_error(failure("Connecting to " + host));
+
+	DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI;
+	if (https) flags |= INTERNET_FLAG_SECURE;
+
+	InternetHandle request(HttpOpenRequestA(connection.get(), method.c_str(), path.c_str(), NULL, NULL, NULL, flags, 0));
+	if (!request) throw runtime_error(failure("Opening the request to " + host));
+
+	if (!HttpSendRequestA(request.get(),
+	                      headers.empty() ? NULL : headers.c_str(), static_cast<DWORD>(headers.size()),
+	                      body.empty() ? NULL : const_cast<char*>(body.data()), static_cast<DWORD>(body.size())))
+	{
+		throw runtime_error(failure("Request to " + host));
+	}
+
+	DWORD status = 0;
+	DWORD status_size = sizeof(status);
+	if (!HttpQueryInfoA(request.get(), HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &status_size, NULL))
+	{
+		throw runtime_error(failure("Reading the answer of " + host));
+	}
+	if (status != 200)
+	{
+		throw runtime_error("HTTPS status: " + to_string(status) + " from " + host);
+	}
 
 	string output;
-
-	// Try to read data from the URL
-	do
+	char buffer[16 * 1024];
+	DWORD bytes_read = 0;
+	while (true)
 	{
-		if (InternetReadFile(url_handle, buffer, buffer_size, &bytes_read))
+		if (!InternetReadFile(request.get(), buffer, sizeof(buffer), &bytes_read))
 		{
-			if (bytes_read == 0)
-				break;
-
-			output = output + string(buffer, bytes_read);
+			throw runtime_error(failure("Downloading from " + host));
 		}
-		else
-		{
-			if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
-			{
-				// TODO handle error
-				break;
-			}
-
-			// If we failed due to insufficient buffer, grow buffer and loop
-			delete[] buffer;
-			buffer_size += buffer_block_size;
-			buffer = new char[buffer_size];
-		}
+		if (bytes_read == 0) break;
+		output.append(buffer, bytes_read);
 	}
-	while (true);
-
-	InternetCloseHandle(url_handle);
-	InternetCloseHandle(internet_handle);
-
 	return output;
 }
 
-
-tuple<double, double> BeluxUtil::calculate_mach(string callsign, int flightlevel, int gs, double hdg, double lat,
-                                                double lon)
+string BeluxUtil::download_weather_file()
 {
-	if (!mach_timeout.contains(callsign) || (get<1>(mach_timeout[callsign]) + 5) < std::time(0) &&
-		weatherdoc != NULL && !weatherdoc.HasParseError())
+	// No EuroScope / member access here: this runs on a worker thread. Throws on failure.
+	return http_request("www.wachters.be", "/windy/weather.json", false, "GET", "", "", 5000);
+}
+
+namespace
+{
+	/** Member lookup that never asserts: nullptr if obj is not an object or has no such member. */
+	const rapidjson::Value* findMember(const rapidjson::Value& obj, const char* key)
 	{
-		const int possibleFL_length = 17;
-		vector<int> possibleFL = {0, 1, 30, 50, 64, 2, 100, 3, 140, 4, 180, 5, 240, 6, 300, 340, 390};
-		int FL = closest(possibleFL, flightlevel);
-		string closest = closest_location(lat, lon);
-
-		//double kelvin = 0, windheading = 0, windspeed = 0;
-		double kelvin = stod(
-			weatherdoc["data"].GetObject()[closest.c_str()].GetObject()[to_string(FL).c_str()].GetObject()["T(K)"].
-			GetString());
-		double windheading = stod(
-			weatherdoc["data"].GetObject()[closest.c_str()].GetObject()[to_string(FL).c_str()].GetObject()["windhdg"].
-			GetString());
-		double windspeed = stod(
-			weatherdoc["data"].GetObject()[closest.c_str()].GetObject()[to_string(FL).c_str()].GetObject()["windspeed"].
-			GetString());
-
-		//string test = to_string(kelvin) + " " + to_string(windheading) + " " + to_string(windspeed);
-		//AfxMessageBox("renewing", MB_OK);
-
-		double LSS = 643.855 * (pow((kelvin / 273.15), 0.5));
-		double hdgdiff = abs(hdg - windheading);
-		double raddiff = (hdgdiff * M_PI) / 180;
-		double cosval = cos(raddiff);
-		double trueAS = gs + (cosval * windspeed);
-		double mach = trueAS / LSS;
-		double IAS = trueAS / (1 + (flightlevel / 10) * 0.0175);
-
-		get<1>(mach_timeout[callsign]) = std::time(0);
-		get<0>(mach_timeout[callsign]) = tuple<double, double>(mach, IAS);
+		if (!obj.IsObject()) return nullptr;
+		const auto it = obj.FindMember(key);
+		return it == obj.MemberEnd() ? nullptr : &it->value;
 	}
 
+	/** Weather values are strings in the file, accept plain numbers too. */
+	std::optional<double> numberValue(const rapidjson::Value* v)
+	{
+		if (v == nullptr) return std::nullopt;
+		if (v->IsNumber()) return v->GetDouble();
+		if (!v->IsString()) return std::nullopt;
+		try { return std::stod(v->GetString()); }
+		catch (const std::exception&) { return std::nullopt; }
+	}
+}
+
+string BeluxUtil::load_weather_file(const string& json)
+{
+	Document doc;
+	if (doc.Parse<0>(json.c_str()).HasParseError() || !doc.IsObject())
+	{
+		throw runtime_error("weather.json could not be parsed succesfully.");
+	}
+
+	const rapidjson::Value* info = findMember(doc, "info");
+	const rapidjson::Value* datestring = info ? findMember(*info, "datestring") : nullptr;
+	const rapidjson::Value* data = findMember(doc, "data");
+	if (datestring == nullptr || !datestring->IsString() || data == nullptr || !data->IsObject())
+	{
+		throw runtime_error("weather.json has an unexpected layout.");
+	}
+
+	const string date = datestring->GetString();
+	weatherdoc.Swap(doc); // only replace the loaded data once the new file is known to be good
+	weather_loaded = true;
+	mach_timeout.clear(); // recalculate with the new data
+	return date;
+}
+
+void BeluxUtil::clear_weather()
+{
+	Document empty;
+	weatherdoc.Swap(empty); // the old data (and its allocator) go away with `empty`
+	weather_loaded = false;
+	mach_timeout.clear();
+}
+
+tuple<double, double> BeluxUtil::calculate_mach(const string& callsign, int flightlevel, int gs, double hdg, double lat,
+                                                double lon)
+{
+	const time_t now = std::time(nullptr);
+	const auto cached = mach_timeout.find(callsign);
+
+	// recent value: reuse it
+	if (cached != mach_timeout.end() && get<1>(cached->second) + 5 >= now)
+		return get<0>(cached->second);
+
+	// no usable weather data: keep the last value, or report 0 (caller shows nothing)
+	const tuple<double, double> fallback = (cached != mach_timeout.end()) ? get<0>(cached->second) : tuple<double, double>(0.0, 0.0);
+	if (!weather_loaded)
+		return fallback;
+
+	static const vector<int> possibleFL = {0, 1, 30, 50, 64, 2, 100, 3, 140, 4, 180, 5, 240, 6, 300, 340, 390};
+	const int FL = closest(possibleFL, flightlevel);
+	const string closest = closest_location(lat, lon);
+
+	const rapidjson::Value* data = findMember(weatherdoc, "data");
+	const rapidjson::Value* station = data ? findMember(*data, closest.c_str()) : nullptr;
+	const rapidjson::Value* level = station ? findMember(*station, to_string(FL).c_str()) : nullptr;
+	if (level == nullptr)
+		return fallback;
+
+	const auto kelvin = numberValue(findMember(*level, "T(K)"));
+	const auto windheading = numberValue(findMember(*level, "windhdg"));
+	const auto windspeed = numberValue(findMember(*level, "windspeed"));
+	if (!kelvin || !windheading || !windspeed || *kelvin <= 0)
+		return fallback;
+
+	double LSS = 643.855 * (pow((*kelvin / 273.15), 0.5));
+	double hdgdiff = abs(hdg - *windheading);
+	double raddiff = (hdgdiff * M_PI) / 180;
+	double cosval = cos(raddiff);
+	double trueAS = gs + (cosval * *windspeed);
+	double mach = trueAS / LSS;
+	double IAS = trueAS / (1 + (flightlevel / 10) * 0.0175);
+
+	mach_timeout[callsign] = { tuple<double, double>(mach, IAS), now };
 	return get<0>(mach_timeout[callsign]);
 }
 

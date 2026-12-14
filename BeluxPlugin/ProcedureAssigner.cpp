@@ -6,6 +6,63 @@
 #include <boost/algorithm/string.hpp>
 #include <utility>
 #include <variant>
+#include <cctype>
+#include <string_view>
+
+extern bool DEBUG_print; // BeluxPlugin.cpp
+
+// Builds the message only when debug mode is on: the texts (with routes) are made for every aircraft every few seconds
+#define DEBUG_LOG(text) do { if (DEBUG_print) debug_printer(text); } while (false)
+
+namespace
+{
+	enum class FixMatch { None, Sid, Exact };
+
+	/**
+	 * Does a route element stand for the fix? Whole names only, a trailing "/..." (speed/level, runway) is ignored:
+	 * "CIV" and "CIV/N0450F350" are Exact, SID names like "CIV5C" or "CIV5C/25R" are Sid,
+	 * "CIVIL" or "DECIV" are None (a plain substring search matched those too).
+	 */
+	FixMatch match_fix(std::string_view element, std::string_view fix)
+	{
+		if (fix.empty()) return FixMatch::None;
+
+		const size_t slash = element.find('/');
+		const std::string_view core = (slash == std::string_view::npos) ? element : element.substr(0, slash);
+
+		if (core == fix) return FixMatch::Exact;
+		if (core.size() > fix.size() && core.starts_with(fix) &&
+			std::isdigit(static_cast<unsigned char>(core[fix.size()])))
+			return FixMatch::Sid;
+		return FixMatch::None;
+	}
+
+	struct RouteElement
+	{
+		std::string_view text;
+		size_t end; // position just after the element in the route string
+	};
+
+	/** Splits a route on whitespace, keeping where each element ends. The views point into route. */
+	std::vector<RouteElement> split_route(const std::string& route)
+	{
+		std::vector<RouteElement> out;
+		size_t pos = 0;
+		while (pos < route.size())
+		{
+			while (pos < route.size() && std::isspace(static_cast<unsigned char>(route[pos]))) ++pos;
+			const size_t begin = pos;
+			while (pos < route.size() && !std::isspace(static_cast<unsigned char>(route[pos]))) ++pos;
+			if (pos > begin) out.push_back({ std::string_view(route).substr(begin, pos - begin), pos });
+		}
+		return out;
+	}
+
+	std::vector<RouteElement> split_route(std::string&&) = delete; // the views would point into a destroyed temporary
+
+	/** How long a suggestion stays cached: time based SID rules and LARA areas change over time. */
+	constexpr auto CACHE_LIFETIME = std::chrono::minutes(2);
+}
 
 bool ProcedureAssigner::should_process(const EuroScopePlugIn::CFlightPlan& flight_plan,
 	bool ignore_already_assigned) const
@@ -14,7 +71,7 @@ bool ProcedureAssigner::should_process(const EuroScopePlugIn::CFlightPlan& fligh
 		return false; // No reason to change it from under the ATCO
 
 	const auto adep = std::string(flight_plan.GetFlightPlanData().GetOrigin());
-	if (ranges::find(airports, adep) == std::end(airports))
+	if (!airports.contains(adep))
 		return false; // Not an airport we handle
 
 	if (!flight_plan.IsValid() || !flight_plan.GetCorrelatedRadarTarget().IsValid())
@@ -33,17 +90,17 @@ bool ProcedureAssigner::should_process(const EuroScopePlugIn::CFlightPlan& fligh
 	if (!ignore_already_assigned)
 	{
 		const std::string route = flight_plan.GetFlightPlanData().GetRoute();
-		debug_printer("Checking if we have a SID for " + callsign + " in " + route);
-		const auto sids = sid_allocation.sids_for_airport(adep);
+		DEBUG_LOG("Checking if we have a SID for " + callsign + " in " + route);
+		const auto& sids = sid_allocation.sids_for_airport(adep);
 		for (auto& sid : sids)
 		{
 			if (route.find(sid) != std::string::npos)
 			{
-				debug_printer("Found a SID for " + callsign);
+				DEBUG_LOG("Found a SID for " + callsign);
 				return false; // We assume a SID was already assigned by a controller
 			}
 		}
-		debug_printer("Did not find SID for " + callsign + " at " + adep);
+		DEBUG_LOG("Did not find SID for " + callsign + " at " + adep);
 	}
 
 	return true;
@@ -65,11 +122,17 @@ std::optional<std::string> ProcedureAssigner::get_runway(const EuroScopePlugIn::
 	if (departure_runways->at(origin).size() == 1)
 		return origin_runways.at(0);
 
+	// The runway list keeps the sector file order (not sorted), so search it linearly
+	const auto has_runway = [&origin_runways](const char* name)
+	{
+		return std::ranges::find(origin_runways, std::string(name)) != origin_runways.end();
+	};
+
 	if (origin == "EBLG")
 	{
 		// For EBLG, we never assign 22R/04L by default
-		const bool has_04R = ranges::binary_search(origin_runways, std::string("04R"));
-		const bool has_22L = ranges::binary_search(origin_runways, std::string("22L"));
+		const bool has_04R = has_runway("04R");
+		const bool has_22L = has_runway("22L");
 
 		if (has_04R)
 			return "04R";
@@ -81,12 +144,9 @@ std::optional<std::string> ProcedureAssigner::get_runway(const EuroScopePlugIn::
 	}
 
 	// Should only get here at EBBR
-	const bool has_25R = std::binary_search(std::begin(origin_runways), std::end(origin_runways),
-		std::string("25R"));
-	const bool has_19 = std::binary_search(std::begin(origin_runways), std::end(origin_runways),
-		std::string("19"));
-	const bool has_07R = std::binary_search(std::begin(origin_runways), std::end(origin_runways),
-		std::string("07R"));
+	const bool has_25R = has_runway("25R");
+	const bool has_19 = has_runway("19");
+	const bool has_07R = has_runway("07R");
 	const char wtc = flight_plan.GetFlightPlanData().GetAircraftWtc();
 
 	if (has_25R && has_19)
@@ -124,7 +184,7 @@ std::optional<SidEntry> ProcedureAssigner::process_flight_plan(const EuroScopePl
 
 	if (!should_process(flight_plan, force))
 	{
-		debug_printer(callsign + ": Unconcerned during process");
+		DEBUG_LOG(callsign + ": Unconcerned during process");
 		return {};
 	}
 
@@ -142,7 +202,7 @@ std::optional<SidEntry> ProcedureAssigner::process_flight_plan(const EuroScopePl
 
 	if (!maybe_sid.has_value())
 	{
-		debug_printer(callsign + ": Empty Sid entry during process");
+		DEBUG_LOG(callsign + ": Empty Sid entry during process");
 		return {};
 	}
 
@@ -158,17 +218,32 @@ std::optional<SidEntry> ProcedureAssigner::process_flight_plan(const EuroScopePl
 	 * - Or literally anything else
 	 *
 	 * We only know that somewhere in there, we *should* find 'CIV '.
-	 * We will thus simply remove everything before the SID exit fix, and start afresh
+	 * We will thus simply remove everything up to and including the SID exit fix, and start afresh.
+	 * The FIRST element that is the fix itself wins (e.g. "CIV"), otherwise the first SID named after it (e.g. "CIV8J").
+	 * Whole elements only: a later fix like "DECIV" or "CIVIL" must not be taken for "CIV".
 	 */
-	const size_t sid_pos = route_string.rfind(sid.exit_point);
-	if (sid_pos >= route_string.length())
+	const auto elements = split_route(route_string);
+	std::optional<size_t> end;
+	for (const FixMatch wanted : { FixMatch::Exact, FixMatch::Sid })
 	{
-		debug_printer(callsign + ": No SID exit during processing");
+		for (const auto& element : elements)
+		{
+			if (match_fix(element.text, sid.exit_point) == wanted)
+			{
+				end = element.end;
+				break;
+			}
+		}
+		if (end.has_value()) break;
+	}
+
+	if (!end.has_value())
+	{
+		DEBUG_LOG(callsign + ": No SID exit during processing");
 		return {};
 	}
 
-	size_t end = route_string.find(' ', sid_pos);
-	end = end == std::string::npos ? sid_pos + sid.exit_point.length() : end + 1;
+	const std::string rest = boost::trim_left_copy(route_string.substr(*end));
 
 	/*
 	 * Use CIV5K/25R instead of EBBR/25R CIV5K to work around a euroscope bug
@@ -182,17 +257,23 @@ std::optional<SidEntry> ProcedureAssigner::process_flight_plan(const EuroScopePl
 	 */
 	route_string = sid.sid + "/" + sid.rwy
 		+ " " + sid.exit_point
-		+ " " + route_string.substr(end);
+		+ (rest.empty() ? "" : " " + rest);
 	flight_plan_data.SetRoute(route_string.c_str());
 
 	return flight_plan_data.AmendFlightPlan() ? sid : std::optional<SidEntry>{};
 }
 
-size_t ProcedureAssigner::fetch_sid_allocation() const
+std::string ProcedureAssigner::download_sid_allocation()
 {
-	const std::string url = "https://beluxvacc.org/files/navigation_department/datafiles/SID_ALLOCATION.txt";
-	const std::string allocation = BeluxUtil::https_fetch_file(url);
-	return sid_allocation.parse_string(allocation);
+	return BeluxUtil::http_request("beluxvacc.org", "/files/navigation_department/datafiles/SID_ALLOCATION.txt",
+	                               true, "GET", "", "", 5000);
+}
+
+size_t ProcedureAssigner::parse_sid_allocation(const std::string& allocation)
+{
+	const size_t parsed = sid_allocation.parse_string(allocation);
+	cache.clear(); // suggestions made without (or with old) allocation rules are stale now
+	return parsed;
 }
 
 size_t ProcedureAssigner::setup_lara(bool always) const
@@ -216,7 +297,7 @@ size_t ProcedureAssigner::setup_lara(bool always) const
 	catch (exception& e)
 	{
 		const auto msg = "Could not parse LARA, areas may be inaccurate: " + std::string(e.what());
-		debug_printer(msg);
+		DEBUG_LOG(msg);
 		return 0;
 	}
 }
@@ -228,8 +309,12 @@ void ProcedureAssigner::reprocess_all()
 
 void ProcedureAssigner::on_disconnect(const EuroScopePlugIn::CFlightPlan& flight_plan)
 {
-	if (const auto found = cache.find(std::string(flight_plan.GetCallsign())); found != cache.end())
-		cache.erase(found);
+	invalidate(flight_plan.GetCallsign());
+}
+
+void ProcedureAssigner::invalidate(const std::string& callsign)
+{
+	cache.erase(callsign);
 }
 
 void ProcedureAssigner::set_runways(
@@ -254,45 +339,49 @@ std::optional<SidEntry> ProcedureAssigner::suggest(const EuroScopePlugIn::CFligh
 {
 	const std::string callsign = flight_plan.GetCallsign();
 
-	// See if we have it cached
-	if (cache.contains(callsign))
+	// See if we have it cached (and the entry is recent enough)
+	const auto now_steady = std::chrono::steady_clock::now();
+	if (const auto cached = cache.find(callsign);
+		cached != cache.end() && now_steady - cached->second.created < CACHE_LIFETIME)
 	{
-		return cache.at(callsign);
+		return cached->second.entry;
 	}
 
-	// Dit not have it cached, recalculate
+	const auto remember = [this, &callsign, now_steady](const std::optional<SidEntry>& entry)
+	{
+		cache.insert_or_assign(callsign, CacheEntry{ entry, now_steady });
+	};
+
+	// Did not have it cached, recalculate: first route element that is a SID exit fix (or a SID named after one)
 	const auto route_text = std::string(flight_plan.GetFlightPlanData().GetRoute());
 	std::string sid_fix;
-	const auto sid_fixes = sid_allocation.fixes_for_airport(flight_plan.GetFlightPlanData().GetOrigin());
+	const auto& sid_fixes = sid_allocation.fixes_for_airport(flight_plan.GetFlightPlanData().GetOrigin());
 
-	typedef boost::split_iterator<std::string::const_iterator> SplitIter;
-	for (SplitIter i = boost::make_split_iterator(route_text, boost::token_finder(boost::is_space()));
-		i != SplitIter(); ++i)
+	for (const auto& element : split_route(route_text))
 	{
-		auto route_element = boost::copy_range<std::string>(*i);
-		for (auto& fix : sid_fixes)
+		for (const auto& fix : sid_fixes)
 		{
-			if (route_element.find(fix) != std::string::npos)
+			if (match_fix(element.text, fix) != FixMatch::None)
 			{
 				sid_fix = fix;
-				goto found_sid; // I know, I know
+				break;
 			}
 		}
+		if (!sid_fix.empty()) break;
 	}
-found_sid:
 
 	if (sid_fix.empty())
 	{
-		debug_printer(callsign + ": No sid fix in suggest");
-		cache.insert_or_assign(callsign, std::optional<SidEntry>{});
+		DEBUG_LOG(callsign + ": No sid fix in suggest");
+		remember({});
 		return {};
 	}
 
 	const auto maybe_runway = get_runway(flight_plan, sid_fix);
 	if (!maybe_runway.has_value())
 	{
-		debug_printer(callsign + ": No RWY in suggest");
-		cache.insert_or_assign(callsign, std::optional<SidEntry>{});
+		DEBUG_LOG(callsign + ": No RWY in suggest");
+		remember({});
 		return {};
 	}
 
@@ -311,12 +400,19 @@ found_sid:
 	const auto areas = lara_parser.get_active(now);
 
 	const std::string adep = flight_plan_data.GetOrigin();
+
+	// An airport can have active departure runways but no active arrival runway (e.g. departures only),
+	// at() would throw here and take EuroScope down from OnGetTagItem.
+	static const std::vector<std::string> no_runways;
+	const auto arr = arrival_runways->find(adep);
+	const auto& active_arrival_runways = (arr != arrival_runways->end()) ? arr->second : no_runways;
+
 	auto entry = sid_allocation.find(adep,
 		sid_fix,
 		flight_plan_data.GetDestination(),
 		flight_plan_data.GetEngineNumber(),
-		runway, chrono_now, areas, arrival_runways->at(adep));
-	cache.insert_or_assign(callsign, entry);
+		runway, chrono_now, areas, active_arrival_runways);
+	remember(entry);
 	return entry;
 }
 

@@ -10,8 +10,9 @@
 #include <deque>
 #include <time.h>
 #include <vector>
-#include <boost/asio.hpp>
-#include <boost/asio/ssl.hpp>
+#include <future>
+#include <functional>
+#include <list>
 #include <boost/algorithm/string.hpp>
 
 #include <rapidjson/document.h>
@@ -108,12 +109,12 @@ protected:
 	
 	int timeout_value = 1000;
 
-	set<string>* processed;
+	set<string> processed;
 	set<string> activeAirports;
 
 	BeluxGatePlanner gatePlanner;
 	BeluxUtil utils;
-	ProcedureAssigner* procedureAssigner;
+	ProcedureAssigner* procedureAssigner = nullptr;
 
 	// ---- runway intersections (holding points) ---------------------------------------------------------------
 	map<string, pair<string, string>> intersections; // callsign -> (able intersection, cleared intersection)
@@ -153,6 +154,7 @@ protected:
 	set<BeluxScreen*> screens;
 	bool ccamsLoaded = false;
 	bool noScreenWarned = false;
+	bool laraWarned = false; // "Could not parse LARA" was shown already
 	deque<string> squawkQueue;
 	set<string> squawkManual; // queued by the manual function, don't need active auto mode
 	map<string, chrono::steady_clock::time_point> squawkRequested;
@@ -161,13 +163,38 @@ protected:
 	map<string, vector<string>> activeDepRunways;
 	map<string, vector<string>> activeArrRunways;
 
-	map<string, int> QNH{{"EBLG", 0}, {"EBBR", 0}, {"EBOS", 0}};
+	map<string, int> QNH{{"EBLG", 0}, {"EBBR", 0}, {"EBOS", 0}}; // 0 = unknown, -1 = fetch failed
 
-	string GetHttpsRequest(string host, string uri, string request, bool expect_long_json);
-	string GetGateInfo();
-	string GetAirportInfo(const string& airport);
-	string GetLatestPluginVersion();
-	string SwapGate(string callsign, string gate);
+	// ---- background network requests ------------------------------------------------------------------------
+	// Network calls run on worker threads so EuroScope doesn't freeze. The worker only does the download and must
+	// not touch EuroScope or plugin members; `done` runs afterwards on the EuroScope thread (from OnTimer).
+	using TaskDone = std::function<void(const std::string& body, const std::string& error)>;
+	struct BackgroundTask
+	{
+		std::future<std::string> result;
+		TaskDone done;
+	};
+	std::list<BackgroundTask> backgroundTasks;
+	void runInBackground(std::function<std::string()> work, TaskDone done);
+	void processBackgroundTasks();
+	void showHttpsError(const string& error);
+
+	enum class VersionState { Pending, Latest, Outdated, Unknown };
+	VersionState versionState = VersionState::Pending;
+	/** API-based functions (gates) are blocked while running an outdated version. */
+	bool apiAllowed() const { return versionState != VersionState::Outdated; }
+	bool gateFetchInFlight = false;
+	bool weatherFetchInFlight = false;
+	set<string> metarInFlight;
+	void requestMetar(const string& airport);
+	void requestWeatherFile();
+	void ApplyGates(const string& json);
+
+	// These run on worker threads: no EuroScope calls, no members. They throw on failure.
+	static string GetGateInfo(int timeout_ms);
+	static string GetAirportInfo(const string& airport, int timeout_ms);
+	static string GetLatestPluginVersion(int timeout_ms);
+	static string SwapGate(const string& callsign, const string& gate, int timeout_ms);
 	void ProcessMETAR(string airport, string metar);
 	/**
 	 * \brief Sets all active runways in the plugin properties

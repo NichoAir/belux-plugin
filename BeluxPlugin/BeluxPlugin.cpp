@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "BeluxPlugin.hpp"
 
-#include <execution>
+#include <numeric>
 #include <string>
 #include <map>
 #include <set>
@@ -124,6 +124,27 @@ namespace
 		return "NOSTATE";
 	}
 
+	/** Percent-encodes everything except unreserved characters (RFC 3986), for form bodies. */
+	string urlEncode(const string& value)
+	{
+		static const char* hex = "0123456789ABCDEF";
+		string out;
+		for (const unsigned char ch : value)
+		{
+			if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+			{
+				out += static_cast<char>(ch);
+			}
+			else
+			{
+				out += '%';
+				out += hex[ch >> 4];
+				out += hex[ch & 0x0F];
+			}
+		}
+		return out;
+	}
+
 	string upperCopy(string s)
 	{
 		std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
@@ -143,7 +164,6 @@ namespace
 	}
 }
 
-using boost::asio::ip::tcp;
 
 #ifdef _DEBUG
 bool DEBUG_print = true;
@@ -157,8 +177,8 @@ constexpr int DATA_RETENTION_LENGTH = 60;
 BeluxPlugin::BeluxPlugin(void) : CPlugIn(EuroScopePlugIn::COMPATIBILITY_CODE, MY_PLUGIN_NAME, MY_PLUGIN_VERSION,
                                          MY_PLUGIN_DEVELOPER, MY_PLUGIN_COPYRIGHT)
 {
-	versionCheck();
 	loadJSONconfig();
+	versionCheck(); // answer arrives later (OnTimer), the first gate fetch is started from there
 
 	procedureAssigner = new ProcedureAssigner([this](const std::string& text)
 	{
@@ -170,11 +190,11 @@ BeluxPlugin::BeluxPlugin(void) : CPlugIn(EuroScopePlugIn::COMPATIBILITY_CODE, MY
 	if (procedureAssigner->setup_lara() < 1)
 	{
 		printMessage("SID", "Could not parse LARA");
+		laraWarned = true; // the retries in OnTimer stay quiet
 	} else
 	{
 		DisplayUserMessage("Belux Plugin", "SID", "Areas loaded", true, true, false, false, false);
 	}
-	processed = new set<string>();
 
 	// Register Tag item(s).
 	RegisterTagItemType("Assigned Gate", TagDefinitions::item_gate_assign);
@@ -191,27 +211,30 @@ BeluxPlugin::BeluxPlugin(void) : CPlugIn(EuroScopePlugIn::COMPATIBILITY_CODE, MY
 	RegisterTagItemType("Request Timer", TagDefinitions::item_request_timer);
 	RegisterTagItemFunction("Request Menu", TagDefinitions::function_request_menu);
 
-	ProcessMETAR("EBLG", GetAirportInfo("EBLG"));
-	if (function_fetch_gates)
-		FetchAndProcessGates();
+	requestMetar("EBLG");
 
 	if (function_mach_visualisation)
 	{
-		printDebugMessage("API", "fetched weather file " + utils.fetch_weather_file());
+		requestWeatherFile();
 	}
-	try
+
+	runInBackground(&ProcedureAssigner::download_sid_allocation, [this](const string& body, const string& error)
 	{
-		const auto parsed = procedureAssigner->fetch_sid_allocation();
-		printDebugMessage("SID", "Parsed SID allocations: " + std::to_string(parsed));
+		size_t parsed = 0;
+		try
+		{
+			parsed = procedureAssigner->parse_sid_allocation(body);
+			printDebugMessage("SID", "Parsed SID allocations: " + std::to_string(parsed));
+		}
+		catch (const exception&)
+		{
+			printDebugMessage("SID", "Caught an exception");
+		}
 		if (parsed < 1)
 		{
 			printMessage("SID", "Could not parse SID allocation file.");
 		}
-	}
-	catch (exception _e)
-	{
-		printDebugMessage("SID", "Caught an exception");
-	}
+	});
 
 	detectExternalPlugins();
 	refreshControllers();
@@ -220,9 +243,11 @@ BeluxPlugin::BeluxPlugin(void) : CPlugIn(EuroScopePlugIn::COMPATIBILITY_CODE, MY
 
 BeluxPlugin::~BeluxPlugin()
 {
+	// waits for running downloads (all have timeouts), their results are dropped
+	backgroundTasks.clear();
+
 	for (auto* screen : screens) screen->detach();
 	screens.clear();
-	delete processed;
 	delete procedureAssigner;
 }
 
@@ -233,35 +258,46 @@ void BeluxPlugin::versionCheck()
 	DisplayUserMessage("Message", "Belux Plugin", loadingMessage.c_str(), true, true, true, false, false);
 	DisplayUserMessage("Belux Plugin", "Plugin version", loadingMessage.c_str(), true, true, true, false, false);
 
-	if (std::string(MY_PLUGIN_VERSION).find('-') == std::string::npos)
+	if (std::string(MY_PLUGIN_VERSION).find('-') != std::string::npos)
 	{
-		const string latest_version = GetLatestPluginVersion();
-		if (latest_version != "S_ERR")
+		versionState = VersionState::Unknown;
+		DisplayUserMessage("Belux Plugin", "Plugin version", "using BETA version --> skiped verifying version", true,
+		                   true, true, false, false);
+		FetchAndProcessGates();
+		return;
+	}
+
+	const int timeout = timeout_value;
+	runInBackground([timeout] { return GetLatestPluginVersion(timeout); },
+	                [this](const string& body, const string& error)
+	{
+		const string latest_version = boost::trim_copy_if(body, boost::is_any_of(" \t\r\n\""));
+
+		if (!error.empty() || latest_version.empty())
 		{
-			if (latest_version != MY_PLUGIN_VERSION)
-			{
-				string message = "You are using an older version of the Belux plugin. Updating to " + latest_version +
-					" is adviced. For safety, API-based functions have been disabled";
-				function_fetch_gates = false;
-				MessageBox(0, message.c_str(), "Belux plugin version", MB_OK | MB_ICONQUESTION);
-			}
-			else
-			{
-				DisplayUserMessage("Belux Plugin", "Plugin version", "You are using the latest version", true, true,
-				                   true, false, false);
-			}
-		}
-		else
-		{
+			// couldn't check: keep everything enabled, as before
+			versionState = VersionState::Unknown;
+			if (!error.empty()) showHttpsError(error);
 			DisplayUserMessage("Belux Plugin", "Plugin version", "Failed verifying latest version", true, true, true,
 			                   false, false);
 		}
-	}
-	else
-	{
-		DisplayUserMessage("Belux Plugin", "Plugin version", "using BETA version --> skiped verifying version", true,
-		                   true, true, false, false);
-	}
+		else if (latest_version != MY_PLUGIN_VERSION)
+		{
+			// blocks the gate API for this session, no matter what the config or .belux gateon say
+			versionState = VersionState::Outdated;
+			const string message = "You are using an older version of the Belux plugin. Updating to " + latest_version +
+				" is adviced. For safety, API-based functions have been disabled";
+			DisplayUserMessage("Belux Plugin", "Plugin version", message.c_str(), true, true, true, true, true);
+		}
+		else
+		{
+			versionState = VersionState::Latest;
+			DisplayUserMessage("Belux Plugin", "Plugin version", "You are using the latest version", true, true,
+			                   true, false, false);
+		}
+
+		FetchAndProcessGates(); // first gate fetch, does nothing when outdated or switched off
+	});
 }
 
 void BeluxPlugin::loadJSONconfig()
@@ -283,26 +319,47 @@ void BeluxPlugin::loadJSONconfig()
 		ifs.close();
 		printDebugMessage("config", "Loading belux JSON config... ");
 		Document document;
-		if (document.Parse<0>(ss.str().c_str()).HasParseError())
+		if (document.Parse<0>(ss.str().c_str()).HasParseError() || !document.IsObject())
 		{
 			AfxMessageBox(
 				"An error parsing Belux configuration occurred.\nOnce fixed, reload the config by typing '.belux reload'",
 				MB_OK);
+			return; // reading members of a broken document asserts / is undefined behaviour
 		}
-		if (document.HasMember("debug_mode"))
+
+		// member lookup that never asserts: nullptr if missing
+		const auto member = [](const rapidjson::Value& obj, const char* key) -> const rapidjson::Value*
 		{
-			DEBUG_print = document["debug_mode"].GetBool();
-			printDebugMessage("config", "debug mode " + string(DEBUG_print ? "enabled" : "disabled"));
+			if (!obj.IsObject()) return nullptr;
+			const auto it = obj.FindMember(key);
+			return it == obj.MemberEnd() ? nullptr : &it->value;
+		};
+		const auto wrongType = [this](const string& key, const char* expected)
+		{
+			printMessage("Config", "'" + key + "' should be " + expected + ", setting ignored.");
+		};
+
+		if (const auto* v = member(document, "debug_mode"))
+		{
+			if (v->IsBool())
+			{
+				DEBUG_print = v->GetBool();
+				printDebugMessage("config", "debug mode " + string(DEBUG_print ? "enabled" : "disabled"));
+			}
+			else wrongType("debug_mode", "true or false");
 		}
-		if (document.HasMember("API_timeout"))
+		if (const auto* v = member(document, "API_timeout"))
 		{
-			timeout_value = document["API_timeout"].GetInt();
-			printDebugMessage("config", "API timeout to " + std::to_string(timeout_value));
+			if (v->IsInt() && v->GetInt() > 0)
+			{
+				timeout_value = v->GetInt();
+				printDebugMessage("config", "API timeout to " + std::to_string(timeout_value));
+			}
+			else wrongType("API_timeout", "a positive whole number");
 		}
-		if (document.HasMember("on_gate_change"))
+		if (const auto* v = member(document, "on_gate_change"))
 		{
-			// TODO: now why don't you work from the start....
-			const string ogc = document["on_gate_change"].GetString();
+			const string ogc = v->IsString() ? v->GetString() : string();
 			if (ogc == "blink")
 			{
 				on_gate_change = 2;
@@ -324,39 +381,39 @@ void BeluxPlugin::loadJSONconfig()
 			}
 		}
 		else { printDebugMessage("config", "No alert on gate change config."); }
-		if (document.HasMember("functionalities"))
+		if (const auto* functionalities = member(document, "functionalities"))
 		{
-			if (document["functionalities"].GetObject().HasMember("fetch_gates"))
+			const auto readSwitch = [&](const char* key, bool& out, const char* label)
 			{
-				function_fetch_gates = document["functionalities"].GetObject()["fetch_gates"].GetBool();
-				printDebugMessage("config", "Gate assigner " + string(function_fetch_gates ? "enabled" : "disabled"));
-			}
-			if (document["functionalities"].GetObject().HasMember("set_initial_climb"))
+				const auto* v = member(*functionalities, key);
+				if (v == nullptr) return;
+				if (!v->IsBool())
+				{
+					wrongType(string("functionalities.") + key, "true or false");
+					return;
+				}
+				out = v->GetBool();
+				printDebugMessage("config", string(label) + (out ? " enabled" : " disabled"));
+			};
+
+			if (!functionalities->IsObject()) wrongType("functionalities", "an object");
+			readSwitch("fetch_gates", function_fetch_gates, "Gate assigner");
+			readSwitch("set_initial_climb", function_set_initial_climb, "Initial climb");
+			readSwitch("mach_visualisation", function_mach_visualisation, "Mach visualisation");
+		}
+		if (const auto* vspeed = member(document, "vspeed"))
+		{
+			if (const auto* v = member(*vspeed, "threshold"))
 			{
-				function_set_initial_climb = document["functionalities"].GetObject()["set_initial_climb"].GetBool();
-				printDebugMessage(
-					"config", "Initial climb " + string(function_set_initial_climb ? "enabled" : "disabled"));
-			}
-			if (document["functionalities"].GetObject().HasMember("mach_visualisation"))
-			{
-				function_mach_visualisation = document["functionalities"].GetObject()["mach_visualisation"].GetBool();
-				printDebugMessage(
-					"config", "Mach visualisation " + string(function_mach_visualisation ? "enabled" : "disabled"));
+				if (v->IsUint()) vspeed_threshold = v->GetUint();
+				else wrongType("vspeed.threshold", "a positive whole number");
 			}
 		}
-		if (document.HasMember("vspeed"))
-		{
-			if (document["vspeed"].GetObject().HasMember("threshold") && document["vspeed"].GetObject()["threshold"].GetType() == Type::kNumberType)
-			{
-				vspeed_threshold = document["vspeed"].GetObject()["threshold"].GetUint();
-			}
-		}
-		if (document.HasMember("requests") && document["requests"].IsObject())
+		if (const auto* cfg = member(document, "requests"); cfg != nullptr && cfg->IsObject())
 		{
 			// minutes after which the request timer turns yellow / red
-			const rapidjson::Value& cfg = document["requests"];
-			if (cfg.HasMember("caution_minutes") && cfg["caution_minutes"].IsInt()) request_caution_minutes = cfg["caution_minutes"].GetInt();
-			if (cfg.HasMember("warning_minutes") && cfg["warning_minutes"].IsInt()) request_warning_minutes = cfg["warning_minutes"].GetInt();
+			if (const auto* v = member(*cfg, "caution_minutes"); v != nullptr && v->IsInt()) request_caution_minutes = v->GetInt();
+			if (const auto* v = member(*cfg, "warning_minutes"); v != nullptr && v->IsInt()) request_warning_minutes = v->GetInt();
 		}
 		intersectionList.clear();
 		if (document.HasMember("intersection") && document["intersection"].IsObject())
@@ -396,6 +453,9 @@ void BeluxPlugin::loadJSONconfig()
 
 void BeluxPlugin::OnFlightPlanFlightPlanDataUpdate(CFlightPlan FlightPlan)
 {
+	// route / destination / engines may have changed (refiled flight plan): suggest again
+	if (procedureAssigner != nullptr && FlightPlan.IsValid())
+		procedureAssigner->invalidate(FlightPlan.GetCallsign());
 }
 
 void BeluxPlugin::ProcessFlightPlans()
@@ -420,7 +480,7 @@ void BeluxPlugin::ProcessFlightPlans()
 		if (!activeAirports.contains(dep_airport)
 			|| !fp.IsValid() || !fp.GetCorrelatedRadarTarget().IsValid()
 			// OR flightplan has not been loaded/correleted correctly?
-			|| processed->contains(callsign)
+			|| processed.contains(callsign)
 			|| (strcmp(fp.GetTrackingControllerId(), "") != 0 && !fp.GetTrackingControllerIsMe())
 			// OR aircraft is tracked (with exception of aircraft tracked by current controller)
 			|| fp.GetCorrelatedRadarTarget().GetGS() > 5 // OR moving: Ground speed > 5knots
@@ -431,7 +491,7 @@ void BeluxPlugin::ProcessFlightPlans()
 			// OR altitude == 0 -> uncorrelated? alitude should never be zero
 			continue; // THEN SKIP 
 		}
-		processed->insert(callsign);
+		processed.insert(callsign);
 
 		if (function_set_initial_climb)
 		{
@@ -441,7 +501,10 @@ void BeluxPlugin::ProcessFlightPlans()
 			{
 				if (QNH[dep_airport] == 0)
 				{
-					ProcessMETAR(dep_airport, GetAirportInfo(dep_airport));
+					// QNH unknown: fetch it in the background and handle this aircraft again on a later pass
+					requestMetar(dep_airport);
+					processed.erase(callsign);
+					continue;
 				}
 
 				if (QNH[dep_airport] > 995)
@@ -487,10 +550,9 @@ void BeluxPlugin::OnFlightPlanDisconnect(CFlightPlan FlightPlan)
 		intersections.erase(cs);
 		squawkQueue.erase(std::remove(squawkQueue.begin(), squawkQueue.end(), cs), squawkQueue.end());
 	}
-	if (function_set_initial_climb)
-	{
-		processed->erase(FlightPlan.GetCallsign());
-	}
+	// always: with initial climb switched off at disconnect time, a reused callsign would never get its CFL
+	processed.erase(FlightPlan.GetCallsign());
+	utils.forget(FlightPlan.GetCallsign()); // cached mach values
 	procedureAssigner->on_disconnect(FlightPlan);
 }
 
@@ -507,12 +569,24 @@ void BeluxPlugin::ProcessMETAR(string airport, string metar)
     /*
     This does make us save too many METARs, but let's not get too bothered with that, it's a few extra bytes.
     */
-	try {
-		const size_t pos = metar.find("Q") + 1;
-		QNH[airport] = stoi(metar.substr(pos, 4));
-		printDebugMessage("CFL", "SET " + airport + " Q" + to_string(QNH[airport]));
+	// QNH group: a whole word "Q" + 4 digits, e.g. Q1013 (a plain find("Q") also hit weather groups like +SQ)
+	size_t pos = 0;
+	while (pos < metar.size())
+	{
+		while (pos < metar.size() && std::isspace(static_cast<unsigned char>(metar[pos]))) ++pos;
+		const size_t start = pos;
+		while (pos < metar.size() && !std::isspace(static_cast<unsigned char>(metar[pos]))) ++pos;
+
+		const size_t len = pos - start;
+		if (len >= 5 && metar[start] == 'Q' &&
+			std::all_of(metar.begin() + start + 1, metar.begin() + start + 5, [](unsigned char ch) { return std::isdigit(ch) != 0; }) &&
+			(len == 5 || metar[start + 5] == '='))
+		{
+			QNH[airport] = std::stoi(metar.substr(start + 1, 4));
+			printDebugMessage("CFL", "SET " + airport + " Q" + to_string(QNH[airport]));
+			return;
+		}
 	}
-	catch (const exception& e) {}
 }
 
 void BeluxPlugin::OnFunctionCall(int FunctionId, const char* sItemString, POINT Pt, RECT Area)
@@ -565,11 +639,14 @@ void BeluxPlugin::OnFunctionCall(int FunctionId, const char* sItemString, POINT 
 
 void BeluxPlugin::OnTimer(int Counter)
 {
+	processBackgroundTasks(); // results of finished downloads
+
 	sync.processQueue(this);
 
 	if (!ccamsLoaded && Counter % 30 == 0) detectExternalPlugins(); // CCAMS may be loaded after us
 
-	refreshControllers();
+	// the controller list only changes every few seconds on the network: rebuild it every 5 s, not every second
+	if (Counter % 5 == 0) refreshControllers();
 	enforceLowestStation();
 	processSquawkQueue();
 
@@ -585,7 +662,7 @@ void BeluxPlugin::OnTimer(int Counter)
 
 	if (function_mach_visualisation && (Counter % (30 * 60) == 0))
 	{
-		printDebugMessage("API", "fetched weather file " + utils.fetch_weather_file());
+		requestWeatherFile();
 	}
 
 	/*
@@ -593,13 +670,17 @@ void BeluxPlugin::OnTimer(int Counter)
 	 */
 	if ((Counter % 10) == 0 && procedureAssigner->area_rules_count() < 1)
 	{
-	if (procedureAssigner->setup_lara() < 1)
-	{
-		printMessage("SID", "Could not parse LARA");
-	} else
-	{
-		DisplayUserMessage("Belux Plugin", "SID", "Areas loaded", true, true, false, false, false);
-	}
+		if (procedureAssigner->setup_lara() < 1)
+		{
+			// say it once, not every 10 seconds
+			if (!laraWarned) printMessage("SID", "Could not parse LARA");
+			laraWarned = true;
+		}
+		else
+		{
+			DisplayUserMessage("Belux Plugin", "SID", "Areas loaded", true, true, false, false, false);
+			procedureAssigner->reprocess_all(); // suggestions made without the areas are stale
+		}
 	}
 }
 
@@ -610,35 +691,51 @@ void BeluxPlugin::OnAirportRunwayActivityChanged(void)
 	procedureAssigner->reprocess_all();
 }
 
+/** Starts a gate download in the background (at most one at a time). The result is applied by ApplyGates. */
 void BeluxPlugin::FetchAndProcessGates()
 {
-	gatePlanner.parse_json(GetGateInfo());
-	for (auto iter = gatePlanner.gate_list.begin(); iter != gatePlanner.gate_list.end(); ++iter)
-	{
-		string cs = iter->first;
-		BeluxGateEntry entry = iter->second;
-		EuroScopePlugIn::CFlightPlan fp = FlightPlanSelect(cs.c_str());
-		string dest = fp.GetFlightPlanData().GetDestination();
-		string gate = gatePlanner.gate_list[cs].gate;
+	if (!function_fetch_gates || versionState == VersionState::Pending || !apiAllowed() || gateFetchInFlight) return;
 
-		if (gatePlanner.gate_list[cs].gate_has_changed)
+	gateFetchInFlight = true;
+	const int timeout = timeout_value;
+	runInBackground([timeout] { return GetGateInfo(timeout); }, [this](const string& body, const string& error)
+	{
+		gateFetchInFlight = false;
+		if (!error.empty())
+		{
+			showHttpsError(error);
+			return;
+		}
+		if (DEBUG_print) printDebugMessage("API", "received: " + body);
+		if (function_fetch_gates && apiAllowed()) ApplyGates(body); // may have been switched off meanwhile
+	});
+}
+
+void BeluxPlugin::ApplyGates(const string& json)
+{
+	gatePlanner.parse_json(json);
+	for (auto& [cs, entry] : gatePlanner.gate_list)
+	{
+		EuroScopePlugIn::CFlightPlan fp = FlightPlanSelect(cs.c_str());
+		if (!fp.IsValid()) continue; // not in our list (yet): nothing to annotate
+
+		if (entry.gate_has_changed)
 		{
 			//---GATE Change detected------
-			string message = cs + " ==> " + gatePlanner.gate_list[cs].gate;
 			if (on_gate_change)
 			{
+				const string message = cs + " ==> " + entry.gate;
 				const bool blink = on_gate_change > 1;
 				DisplayUserMessage("Belux Plugin", "GATE CHANGE", message.c_str(),
 				                   blink, blink, blink, blink, blink);
 			}
-			gatePlanner.gate_list[cs].color = RGB(50, 205, 50);
-			fp.GetControllerAssignedData().SetFlightStripAnnotation(4, gate.c_str());
+			entry.color = RGB(50, 205, 50);
 		}
 
-		if (string(fp.GetControllerAssignedData().GetFlightStripAnnotation(4)) != gate)
+		auto assigned = fp.GetControllerAssignedData();
+		if (entry.gate != assigned.GetFlightStripAnnotation(4))
 		{
-			fp.GetControllerAssignedData().SetFlightStripAnnotation(4, gate.c_str());
-			//FlightPlan.GetControllerAssignedData().SetScratchPadString(gatePlanner.gate_list[cs].gate.c_str());
+			assigned.SetFlightStripAnnotation(4, entry.gate.c_str());
 		}
 	}
 }
@@ -743,30 +840,33 @@ void BeluxPlugin::OnGetTagItem(CFlightPlan FlightPlan, CRadarTarget RadarTarget,
 			break;
 
 		{
-			const string cs = FlightPlan.GetCallsign();
-			const int gs = FlightPlan.GetCorrelatedRadarTarget().GetGS();
-			const int FL = (int)(FlightPlan.GetCorrelatedRadarTarget().GetPosition().GetFlightLevel() / 100);
-			const double hdg = FlightPlan.GetCorrelatedRadarTarget().GetTrackHeading();
-			const double lat = FlightPlan.GetCorrelatedRadarTarget().GetPosition().GetPosition().m_Latitude;
-			const double lon = FlightPlan.GetCorrelatedRadarTarget().GetPosition().GetPosition().m_Longitude;
-			if (gs > 0)
+			if (!FlightPlan.IsValid()) break;
+			const auto rt = FlightPlan.GetCorrelatedRadarTarget();
+			if (!rt.IsValid()) break;
+
+			const auto position = rt.GetPosition();
+			const int gs = rt.GetGS();
+			if (gs <= 0) break;
+
+			const int FL = position.GetFlightLevel() / 100;
+			const auto coordinate = position.GetPosition();
+			const auto result = utils.calculate_mach(FlightPlan.GetCallsign(), FL, gs, rt.GetTrackHeading(),
+			                                         coordinate.m_Latitude, coordinate.m_Longitude);
+			const double mach = get<0>(result);
+			const int ias = (int)get<1>(result);
+			if (ias <= 0)
+				break; // no weather data (yet)
+
+			if (FL < 245)
 			{
-				const auto result = utils.calculate_mach(cs, FL, gs, hdg, lat, lon);
-				//printDebugMessage(to_string(gs) + " " + to_string(FL) + " " + to_string(hdg) + " " + to_string(lat) + " " + to_string(lon) + "--> " + to_string(mach));
-				const double mach = get<0>(result);
-				const int ias = (int)get<1>(result);
-				std::stringstream stream;
-				stream << std::fixed << std::setprecision(3) << mach;
-				string output;
-				if (FL < 245)
-				{
-					output = "/" + to_string(ias);
-				}
-				else
-				{
-					output = stream.str().substr(1) + "/" + to_string(ias);
-				}
-				strcpy_s(sItemString, 16, output.c_str());
+				snprintf(sItemString, buf_size, "/%d", ias);
+			}
+			else
+			{
+				// ".785/290": mach without the leading 0
+				char machText[16];
+				snprintf(machText, sizeof(machText), "%.3f", mach);
+				snprintf(sItemString, buf_size, "%s/%d", machText + 1, ias);
 			}
 		}
 		break;
@@ -823,18 +923,104 @@ void BeluxPlugin::OnGetTagItem(CFlightPlan FlightPlan, CRadarTarget RadarTarget,
 	}
 }
 
-string BeluxPlugin::GetAirportInfo(const string& airport)
+void BeluxPlugin::runInBackground(std::function<std::string()> work, TaskDone done)
 {
-	const string host = "metar.vatsim.net";
-	const string uri = "/search_metar.php?id=" + airport;
+	backgroundTasks.push_back({ std::async(std::launch::async, std::move(work)), std::move(done) });
+}
 
-	// Form the request.
-	std::stringstream request;
-	request << "GET " << uri << " HTTP/1.1\r\n";;
-	request << "Host: " << host << "\r\n\r\n";
+void BeluxPlugin::processBackgroundTasks()
+{
+	// take the finished tasks out first: a callback may start new tasks or show a message box
+	std::list<BackgroundTask> finished;
+	for (auto it = backgroundTasks.begin(); it != backgroundTasks.end();)
+	{
+		const auto next = std::next(it);
+		if (it->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+		{
+			finished.splice(finished.end(), backgroundTasks, it);
+		}
+		it = next;
+	}
 
-	string response = GetHttpsRequest(host, uri, request.str(), false);
-	return response;
+	for (auto& task : finished)
+	{
+		string body;
+		string error;
+		try
+		{
+			body = task.result.get();
+		}
+		catch (const exception& e)
+		{
+			error = e.what();
+			if (error.empty()) error = "unknown error";
+		}
+		catch (...)
+		{
+			error = "unknown error";
+		}
+		if (task.done) task.done(body, error);
+	}
+}
+
+void BeluxPlugin::showHttpsError(const string& error)
+{
+	DisplayUserMessage("Belux Plugin", "HTTPS error", error.c_str(), true, true, true, false, false);
+}
+
+void BeluxPlugin::requestMetar(const string& airport)
+{
+	if (metarInFlight.contains(airport)) return;
+	metarInFlight.insert(airport);
+
+	const int timeout = timeout_value;
+	runInBackground([airport, timeout] { return GetAirportInfo(airport, timeout); },
+	                [this, airport](const string& body, const string& error)
+	{
+		metarInFlight.erase(airport);
+		if (!error.empty())
+		{
+			showHttpsError(error);
+		}
+		else
+		{
+			if (DEBUG_print) printDebugMessage("API", "received: " + body);
+			ProcessMETAR(airport, body);
+		}
+
+		// still unknown: mark as failed so the CFL falls back like before (ES' own METARs still update it)
+		if (QNH[airport] == 0) QNH[airport] = -1;
+	});
+}
+
+void BeluxPlugin::requestWeatherFile()
+{
+	if (weatherFetchInFlight) return;
+	weatherFetchInFlight = true;
+
+	runInBackground(&BeluxUtil::download_weather_file, [this](const string& body, const string& error)
+	{
+		weatherFetchInFlight = false;
+		string problem = error;
+		if (problem.empty())
+		{
+			try
+			{
+				printDebugMessage("API", "fetched weather file " + utils.load_weather_file(body));
+				return;
+			}
+			catch (const exception& e)
+			{
+				problem = e.what();
+			}
+		}
+		printMessage("Mach", "Could not load the weather file: " + problem);
+	});
+}
+
+string BeluxPlugin::GetAirportInfo(const string& airport, int timeout_ms)
+{
+	return BeluxUtil::http_request("metar.vatsim.net", "/search_metar.php?id=" + airport, true, "GET", "", "", timeout_ms);
 }
 
 void BeluxPlugin::printDebugMessage(const string& function, const string& message)
@@ -849,31 +1035,16 @@ void BeluxPlugin::printMessage(const string& topic, const string& message)
 	DisplayUserMessage("Belux Plugin", topic.c_str(), message.c_str(), true, true, true, true, true);
 }
 
-string BeluxPlugin::GetLatestPluginVersion()
+string BeluxPlugin::GetLatestPluginVersion(int timeout_ms)
 {
-	const string host = "api.beluxvacc.org";
-	const string uri = "/belux-gate-manager-api/version/plugin";
-
-	// Form the request.
-	std::stringstream request;
-	request << "GET " << uri << " HTTP/1.1\r\n";;
-	request << "Host: " << host << "\r\n\r\n";
-
-	return GetHttpsRequest(host, uri, request.str(), false);
+	return BeluxUtil::http_request("api.beluxvacc.org", "/belux-gate-manager-api/version/plugin", true, "GET", "", "",
+	                               timeout_ms);
 }
 
-std::string BeluxPlugin::GetGateInfo()
+std::string BeluxPlugin::GetGateInfo(int timeout_ms)
 {
-	const string host = "api.beluxvacc.org";
-	const string uri = "/belux-gate-manager-api/get_all_assigned_gates/";
-
-	// Form the request.
-	std::stringstream request;
-	request << "GET " << uri << " HTTP/1.1\r\n";;
-	request << "Host: " << host << "\r\n\r\n";
-
-	string response = GetHttpsRequest(host, uri, request.str(), true);
-	return response;
+	return BeluxUtil::http_request("api.beluxvacc.org", "/belux-gate-manager-api/get_all_assigned_gates/", true, "GET",
+	                               "", "", timeout_ms);
 }
 
 void BeluxPlugin::getActiveRunways()
@@ -942,115 +1113,15 @@ void BeluxPlugin::getActiveRunways()
 	activeDepRunways = active_dep_runways;
 }
 
-string BeluxPlugin::SwapGate(string callsign, string gate)
+string BeluxPlugin::SwapGate(const string& callsign, const string& gate, int timeout_ms)
 {
-	const string host = "api.beluxvacc.org";
-	const string uri = "/belux-gate-manager-api/swap_gate/";
+	// form encoded: a gate typed with a space, '&' or '=' must not break the body
+	const string body = "callsign=" + urlEncode(callsign) + "&gate_id=" + urlEncode(gate);
+	const string headers = "Content-Type: application/x-www-form-urlencoded\r\n"
+		"Authorization: " AUTH_SECRET "\r\n";
 
-	// Form the request.
-	std::stringstream request;
-	request << "POST " << uri << " HTTP/1.1\r\n";;
-	request << "Host: " << host << "\r\n";
-	request << "Content-Type: application/x-www-form-urlencoded\r\n";
-	request << "Authorization: " AUTH_SECRET "\r\n";
-	request << "Content-Length: " << (18 + callsign.length() + gate.length()) << "\r\n\r\n";
-	request << "callsign=" + callsign + "&gate_id=" + gate << "\r\n";
-
-	string response = GetHttpsRequest(host, uri, request.str(), false);
-	return response;
-}
-
-string BeluxPlugin::GetHttpsRequest(string host, string uri, string request_string, bool expect_long_json)
-{
-	string data = "";
-	try
-	{
-		// Initialize the asio service.
-		boost::asio::io_context io_service; // io_service was removed in Boost 1.87
-		boost::asio::ssl::context context(boost::asio::ssl::context::sslv23);
-		boost::asio::ssl::stream<tcp::socket> ssock(io_service, context);
-		if (!SSL_set_tlsext_host_name(ssock.native_handle(), host.c_str()))
-		{
-			boost::system::error_code ec{static_cast<int>(::ERR_get_error()), boost::asio::error::get_ssl_category()};
-			throw boost::system::system_error{ec};
-		}
-
-		// Get a list of endpoints corresponding to the server name.
-		tcp::resolver resolver(io_service);
-		auto it = resolver.resolve(host, "https"); // resolver::query was removed in Boost 1.87
-		boost::asio::connect(ssock.lowest_layer(), it);
-		ssock.lowest_layer().set_option(
-			boost::asio::detail::socket_option::integer<SOL_SOCKET, SO_RCVTIMEO>{timeout_value});
-		ssock.lowest_layer().set_option(
-			boost::asio::detail::socket_option::integer<SOL_SOCKET, SO_SNDTIMEO>{timeout_value});
-
-		// Do the SSL handshake
-		ssock.handshake(boost::asio::ssl::stream_base::handshake_type::client);
-
-		// Send the request.
-		boost::asio::streambuf request;
-		ostream request_stream(&request);
-		request_stream << request_string;
-		boost::asio::write(ssock, request);
-
-		// Read the response line.
-		boost::asio::streambuf response;
-		response.prepare(4 * 1024 * 1024); //4MB
-		boost::asio::read_until(ssock, response, "\r\n");
-
-		// Check that response is OK.
-		istream response_stream(&response);
-		string http_version;
-		response_stream >> http_version;
-		unsigned int status_code;
-		response_stream >> status_code;
-		string status_message;
-		getline(response_stream, status_message);
-		if (!response_stream || http_version.substr(0, 5) != "HTTP/" || status_code != 200)
-		{
-			throw exception("HTTPS status: " + status_code);
-		}
-
-		// Read the response headers, which are terminated by a blank line.
-		boost::asio::read_until(ssock, response, "\r\n\r\n");
-		string header;
-		while (getline(response_stream, header) && header != "\r")
-			continue;
-
-		// Write whatever content we already have to output.
-		ostringstream stream;
-		if (response.size() > 0)
-		{
-			stream << &response;
-		}
-
-		if (stream.str().empty()) {
-			return stream.str();
-		}
-
-		if (expect_long_json && stream.str().back() != ']')
-		{
-			// Read until EOF, writing data to output as we go.
-			boost::system::error_code error;
-			while (boost::asio::read(ssock, response,
-			                         boost::asio::transfer_at_least(1), error))
-			{
-				stream << &response;
-				if (stream.str().back() == ']')
-					break;
-			}
-		}
-		data = stream.str();
-		string dbgmsg = "received: " + data;
-		printDebugMessage("API", dbgmsg);
-
-		return data;
-	}
-	catch (exception& e)
-	{
-		DisplayUserMessage("Belux Plugin", "HTTPS error", e.what(), true, true, true, false, false);
-		return "HTTPS_ERROR";
-	}
+	return BeluxUtil::http_request("api.beluxvacc.org", "/belux-gate-manager-api/swap_gate/", true, "POST", headers, body,
+	                               timeout_ms);
 }
 
 bool BeluxPlugin::OnCompileCommand(const char* sCommandLine)
@@ -1120,27 +1191,40 @@ bool BeluxPlugin::OnCompileCommand(const char* sCommandLine)
 		if (ControllerMyself().GetFacility() >= 3 || DEBUG_print)
 		{
 			bool longcmd = boost::algorithm::starts_with(sCommandLine, ".belux setgate");
-			string gate = (longcmd ? buffer.erase(0, 15) : buffer.erase(0, 4));
+			// ".belux setgate A1" / ".bsg A1": everything after the command word, without surrounding spaces
+			string gate = boost::trim_copy(longcmd ? buffer.substr(strlen(".belux setgate")) : buffer.substr(strlen(".bsg")));
 
 			string selected_callsign = RadarTargetSelectASEL().GetCallsign();
 			if (selected_callsign != "" && gate != "")
 			{
-				string result = SwapGate(selected_callsign, gate);
-				string message;
-				if (result != "HTTPS_ERROR")
+				if (!apiAllowed())
 				{
-					message = selected_callsign + " succesfully assigned to gate " + gate;
-					gatePlanner.gate_list[selected_callsign].gate = gate;
-					gatePlanner.gate_list[selected_callsign].isFetched = true;
+					printMessage("Gate assignment", "API-based functions are disabled: please update the Belux plugin.");
+					return true;
+				}
 
-					EuroScopePlugIn::CFlightPlan fp = FlightPlanSelect(selected_callsign.c_str());
-					fp.GetControllerAssignedData().SetFlightStripAnnotation(4, gate.c_str());
-				}
-				else
+				// sent in the background, the result is shown when the API has answered
+				const int timeout = timeout_value;
+				runInBackground([selected_callsign, gate, timeout] { return SwapGate(selected_callsign, gate, timeout); },
+				                [this, selected_callsign, gate](const string&, const string& error)
 				{
-					message = "Something went wrong when trying to assign gate " + gate + "  to " + selected_callsign;
-				}
-				printMessage("Gate assignment", message);
+					string message;
+					if (error.empty())
+					{
+						message = selected_callsign + " succesfully assigned to gate " + gate;
+						gatePlanner.gate_list[selected_callsign].gate = gate;
+						gatePlanner.gate_list[selected_callsign].isFetched = true;
+
+						EuroScopePlugIn::CFlightPlan fp = FlightPlanSelect(selected_callsign.c_str());
+						if (fp.IsValid()) fp.GetControllerAssignedData().SetFlightStripAnnotation(4, gate.c_str());
+					}
+					else
+					{
+						showHttpsError(error);
+						message = "Something went wrong when trying to assign gate " + gate + "  to " + selected_callsign;
+					}
+					printMessage("Gate assignment", message);
+				});
 				return true;
 			}
 		}
@@ -1150,6 +1234,11 @@ bool BeluxPlugin::OnCompileCommand(const char* sCommandLine)
 		sCommandLine, ".belux gateoff"))
 	{
 		function_fetch_gates = (buffer.erase(0, 11) == "on");
+		if (function_fetch_gates && !apiAllowed())
+		{
+			printMessage("Functionalities", "Gate assignment stays disabled: please update the Belux plugin.");
+			return true;
+		}
 		printMessage("Functionalities", "Gate assignment " + string(function_fetch_gates ? "enabled" : "disabled"));
 		return true;
 	}
@@ -1170,12 +1259,14 @@ bool BeluxPlugin::OnCompileCommand(const char* sCommandLine)
 		printMessage("Functionalities",
 		             "Mach visualisation " + string(function_mach_visualisation ? "enabled" : "disabled"));
 		if (function_mach_visualisation)
-			printDebugMessage("API", "fetched weather file " + utils.fetch_weather_file());
+			requestWeatherFile();
+		else
+			utils.clear_weather(); // the weather file is large, don't keep it in memory unused
 		return true;
 	}
 	if (boost::algorithm::starts_with(sCommandLine, ".belux machupdate"))
 	{
-		printDebugMessage("API", "fetched weather file " + utils.fetch_weather_file());
+		requestWeatherFile();
 		return true;
 	}
 
@@ -1313,6 +1404,8 @@ bool BeluxPlugin::hasLowerAtc(const string& icao, bool toActivate)
 
 bool BeluxPlugin::enableAuto(const string& icao)
 {
+	refreshControllers(); // decide on the current list, not one up to 5 s old
+
 	if (!activeDepRunways.contains(icao))
 	{
 		printMessage("Auto", "[" + icao + "] is not an active departure airport.");
